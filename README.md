@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # WebsiteAuditApp
 
 A full-stack **Website Audit & Lead Follow-up** web application built with React, Vite, Node.js, Express (ES Modules), and SQLite (`node:sqlite`).
@@ -315,3 +316,6 @@ All external provider calls (target websites, Meta Graph API, SkipCash API) are 
 - [x] Automated tests executed and passing
 - [x] GitHub Actions PR CI workflow included
 - [x] `README.md`, `.env.example`, `.gitignore`, and `AI_WORK_LOG.md` created
+=======
+# WebsiteAuditApp
+>>>>>>> 969f601bbc6f90fe5e3a117295c41c7b355d5e96
