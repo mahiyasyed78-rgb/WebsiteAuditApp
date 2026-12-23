@@ -27,7 +27,6 @@ describe('SSRF Protection & URL Validation', () => {
       port: 0,
       frontendOrigin: '*',
       audit: { timeoutMs: 3000, maxBytes: 512 * 1024, maxRedirects: 3, userAgent: 'TestAgent/1.0' },
-      whatsapp: { mode: 'mock', apiVersion: 'v22.0', hasCredentials: false },
       skipcash: {
         mode: 'simulated',
         baseUrl: 'https://skipcashtest.azurewebsites.net',

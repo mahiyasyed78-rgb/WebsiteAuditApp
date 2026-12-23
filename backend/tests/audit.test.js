@@ -26,7 +26,6 @@ describe('Website Audit API & Metadata Extraction', () => {
       port: 0,
       frontendOrigin: '*',
       audit: { timeoutMs: 5000, maxBytes: 1024 * 1024, maxRedirects: 5, userAgent: 'TestAgent/1.0' },
-      whatsapp: { mode: 'mock', apiVersion: 'v22.0', hasCredentials: false },
       skipcash: {
         mode: 'simulated',
         baseUrl: 'https://skipcashtest.azurewebsites.net',
@@ -121,5 +120,7 @@ describe('Website Audit API & Metadata Extraction', () => {
     assert.equal(detailRes.status, 200);
     const detailData = await detailRes.json();
     assert.equal(detailData.audit.page_title, 'Example Landing Page');
+    assert.equal(detailData.findings.overallScore, created.findings.overallScore);
+    assert.equal('findings_json' in detailData.audit, false);
   });
 });

@@ -28,6 +28,7 @@ export function createDatabase(databasePath) {
       http_status INTEGER,
       audit_status TEXT NOT NULL CHECK (audit_status IN ('success', 'failed')),
       error_message TEXT,
+      findings_json TEXT,
       page_title TEXT,
       meta_description TEXT,
       canonical_url TEXT,
@@ -41,41 +42,56 @@ export function createDatabase(databasePath) {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       audit_id INTEGER REFERENCES audits(id) ON DELETE SET NULL,
       name TEXT NOT NULL,
-      test_phone TEXT NOT NULL,
-      whatsapp_consent INTEGER NOT NULL CHECK (whatsapp_consent IN (0, 1)),
-      consent_recorded_at TEXT,
+      email TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
-    CREATE TABLE IF NOT EXISTS message_attempts (
+    CREATE TABLE IF NOT EXISTS email_history (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
       audit_id INTEGER REFERENCES audits(id) ON DELETE SET NULL,
+      lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
+      recipient TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      description TEXT,
+      body_html TEXT NOT NULL,
+      body_text TEXT,
+      status TEXT NOT NULL CHECK (status IN ('pending', 'sent', 'failed')),
       provider_message_id TEXT,
-      message_body TEXT NOT NULL,
-      status TEXT NOT NULL CHECK (status IN ('accepted', 'failed', 'mock_sent')),
-      delivery_status TEXT NOT NULL DEFAULT 'not_confirmed',
-      mode TEXT NOT NULL CHECK (mode IN ('live', 'mock')),
-      request_payload_preview TEXT,
-      error_message TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      error_details TEXT,
+      idempotency_key TEXT UNIQUE,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      sent_at TEXT
     );
 
     CREATE TABLE IF NOT EXISTS payments (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       audit_id INTEGER REFERENCES audits(id) ON DELETE SET NULL,
+      uid TEXT,
       transaction_id TEXT NOT NULL UNIQUE,
+      idempotency_key TEXT UNIQUE,
       service_name TEXT NOT NULL,
+      subject TEXT,
+      description TEXT,
+      custom1 TEXT,
       amount TEXT NOT NULL,
       currency TEXT NOT NULL,
       customer_name TEXT,
       customer_email TEXT,
       customer_phone TEXT,
+      street TEXT,
+      city TEXT,
+      state TEXT,
+      country TEXT,
+      postal_code TEXT,
       provider_reference TEXT UNIQUE,
+      visa_id TEXT,
       checkout_url TEXT,
-      status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'failed')),
-      mode TEXT NOT NULL CHECK (mode IN ('sandbox', 'simulated')),
+      return_url TEXT,
+      status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'cancelled', 'failed')),
+      mode TEXT NOT NULL CHECK (mode IN ('sandbox', 'production', 'simulated')),
+      environment TEXT NOT NULL DEFAULT 'sandbox',
       last_status_id INTEGER,
+      verified_at TEXT,
       error_message TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -93,12 +109,342 @@ export function createDatabase(databasePath) {
       received_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS notification_preferences (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id TEXT NOT NULL UNIQUE,
+      email_address TEXT,
+      email_enabled INTEGER NOT NULL DEFAULT 0 CHECK (email_enabled IN (0, 1)),
+      notify_audit_started INTEGER NOT NULL DEFAULT 1 CHECK (notify_audit_started IN (0, 1)),
+      notify_audit_completed INTEGER NOT NULL DEFAULT 1 CHECK (notify_audit_completed IN (0, 1)),
+      notify_audit_failed INTEGER NOT NULL DEFAULT 1 CHECK (notify_audit_failed IN (0, 1)),
+      notify_critical_issues INTEGER NOT NULL DEFAULT 1 CHECK (notify_critical_issues IN (0, 1)),
+      notify_poor_performance INTEGER NOT NULL DEFAULT 1 CHECK (notify_poor_performance IN (0, 1)),
+      notify_report_available INTEGER NOT NULL DEFAULT 1 CHECK (notify_report_available IN (0, 1)),
+      last_email_sent_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS notification_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id TEXT NOT NULL,
+      audit_id INTEGER REFERENCES audits(id) ON DELETE SET NULL,
+      channel TEXT NOT NULL CHECK (channel IN ('email')),
+      event_type TEXT NOT NULL,
+      event_key TEXT NOT NULL UNIQUE,
+      recipient TEXT,
+      status TEXT NOT NULL CHECK (status IN ('sent', 'failed', 'skipped')),
+      provider_message_id TEXT,
+      error_message TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE INDEX IF NOT EXISTS idx_audits_created_at ON audits(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_leads_created_at ON leads(created_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_messages_created_at ON message_attempts(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_email_history_created_at ON email_history(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_payments_created_at ON payments(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_payments_provider_ref ON payments(provider_reference);
+    CREATE INDEX IF NOT EXISTS idx_notification_logs_created_at ON notification_logs(created_at DESC);
   `);
 
+  migrateAuditFindings(db);
+  migrateLegacyMessagingTables(db, databasePath);
+  migratePaymentsTableIfNeeded(db);
+  migrateNotificationsTablesIfNeeded(db);
+
   return db;
+}
+
+function migrateAuditFindings(db) {
+  const columns = new Set(
+    db.prepare('PRAGMA table_info(audits)').all().map((column) => column.name),
+  );
+  if (!columns.has('findings_json')) {
+    db.exec('ALTER TABLE audits ADD COLUMN findings_json TEXT;');
+  }
+}
+
+function migrateLegacyMessagingTables(db, databasePath) {
+  const hasMessageAttempts = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'message_attempts'")
+    .get();
+  if (hasMessageAttempts) {
+    db.exec('DROP TABLE IF EXISTS message_attempts;');
+  }
+
+  const leadsInfo = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'leads'")
+    .get();
+  if (leadsInfo?.sql && !leadsInfo.sql.includes('email TEXT')) {
+    const columns = new Set(
+      db.prepare('PRAGMA table_info(leads)').all().map((c) => c.name),
+    );
+    const selectEmail = columns.has('email') ? "COALESCE(email, '')" : "''";
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec('BEGIN TRANSACTION;');
+    try {
+      db.exec(`
+        CREATE TABLE leads_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          audit_id INTEGER REFERENCES audits(id) ON DELETE SET NULL,
+          name TEXT NOT NULL,
+          email TEXT NOT NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO leads_new (id, audit_id, name, email, created_at)
+        SELECT id, audit_id, name, ${selectEmail}, created_at FROM leads;
+        DROP TABLE leads;
+        ALTER TABLE leads_new RENAME TO leads;
+        CREATE INDEX IF NOT EXISTS idx_leads_created_at ON leads(created_at DESC);
+      `);
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+
+  if (hasMessageAttempts) {
+    db.exec('VACUUM;');
+    if (databasePath !== ':memory:') {
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    }
+  }
+}
+
+/**
+ * Removes legacy non-email settings and log entries while preserving email data.
+ */
+function migrateNotificationsTablesIfNeeded(db) {
+  const prefInfo = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'notification_preferences'")
+    .get();
+  const allowedPreferenceColumns = new Set([
+    'id',
+    'user_id',
+    'email_address',
+    'email_enabled',
+    'notify_audit_started',
+    'notify_audit_completed',
+    'notify_audit_failed',
+    'notify_critical_issues',
+    'notify_poor_performance',
+    'notify_report_available',
+    'last_email_sent_at',
+    'created_at',
+    'updated_at',
+  ]);
+  const preferenceColumns = db
+    .prepare('PRAGMA table_info(notification_preferences)')
+    .all()
+    .map((column) => column.name);
+  const hasNonEmailPreferences = preferenceColumns.some(
+    (column) => !allowedPreferenceColumns.has(column),
+  );
+  if (prefInfo?.sql && hasNonEmailPreferences) {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec('BEGIN TRANSACTION;');
+    try {
+      db.exec(`
+        DROP INDEX IF EXISTS idx_notification_prefs_tg_code;
+        CREATE TABLE notification_preferences_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id TEXT NOT NULL UNIQUE,
+          email_address TEXT,
+          email_enabled INTEGER NOT NULL DEFAULT 0 CHECK (email_enabled IN (0, 1)),
+          notify_audit_started INTEGER NOT NULL DEFAULT 1 CHECK (notify_audit_started IN (0, 1)),
+          notify_audit_completed INTEGER NOT NULL DEFAULT 1 CHECK (notify_audit_completed IN (0, 1)),
+          notify_audit_failed INTEGER NOT NULL DEFAULT 1 CHECK (notify_audit_failed IN (0, 1)),
+          notify_critical_issues INTEGER NOT NULL DEFAULT 1 CHECK (notify_critical_issues IN (0, 1)),
+          notify_poor_performance INTEGER NOT NULL DEFAULT 1 CHECK (notify_poor_performance IN (0, 1)),
+          notify_report_available INTEGER NOT NULL DEFAULT 1 CHECK (notify_report_available IN (0, 1)),
+          last_email_sent_at TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        INSERT INTO notification_preferences_new (
+          id, user_id, email_address, email_enabled,
+          notify_audit_started, notify_audit_completed, notify_audit_failed,
+          notify_critical_issues, notify_poor_performance, notify_report_available,
+          last_email_sent_at, created_at, updated_at
+        )
+        SELECT
+          id, user_id, email_address, email_enabled,
+          notify_audit_started, notify_audit_completed, notify_audit_failed,
+          notify_critical_issues, notify_poor_performance, notify_report_available,
+          last_email_sent_at, created_at, updated_at
+        FROM notification_preferences;
+
+        DROP TABLE notification_preferences;
+        ALTER TABLE notification_preferences_new RENAME TO notification_preferences;
+      `);
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+
+  const logInfo = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'notification_logs'")
+    .get();
+  if (logInfo?.sql && !logInfo.sql.includes("channel IN ('email')")) {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec('BEGIN TRANSACTION;');
+    try {
+      db.exec(`
+        CREATE TABLE notification_logs_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id TEXT NOT NULL,
+          audit_id INTEGER REFERENCES audits(id) ON DELETE SET NULL,
+          channel TEXT NOT NULL CHECK (channel IN ('email')),
+          event_type TEXT NOT NULL,
+          event_key TEXT NOT NULL UNIQUE,
+          recipient TEXT,
+          status TEXT NOT NULL CHECK (status IN ('sent', 'failed', 'skipped')),
+          provider_message_id TEXT,
+          error_message TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        INSERT INTO notification_logs_new (
+          id, user_id, audit_id, channel, event_type, event_key,
+          recipient, status, provider_message_id, error_message, created_at
+        )
+        SELECT
+          id, user_id, audit_id, channel, event_type, event_key,
+          recipient, status, provider_message_id, error_message, created_at
+        FROM notification_logs
+        WHERE channel = 'email';
+
+        DROP TABLE notification_logs;
+        ALTER TABLE notification_logs_new RENAME TO notification_logs;
+        CREATE INDEX IF NOT EXISTS idx_notification_logs_created_at ON notification_logs(created_at DESC);
+      `);
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+}
+
+/**
+ * Safely migrates pre-existing payments tables created before 'cancelled', 'production',
+ * idempotency_key, environment, visa_id, and verified_at were added.
+ */
+function migratePaymentsTableIfNeeded(db) {
+  const tableInfo = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payments'")
+    .get();
+  if (!tableInfo?.sql) return;
+
+  const sql = tableInfo.sql;
+  const needsRebuild =
+    !sql.includes("'cancelled'") ||
+    !sql.includes("'production'") ||
+    !sql.includes('idempotency_key') ||
+    !sql.includes('environment') ||
+    !sql.includes('visa_id') ||
+    !sql.includes('verified_at');
+
+  const columns = new Set(
+    db
+      .prepare('PRAGMA table_info(payments)')
+      .all()
+      .map((col) => col.name),
+  );
+
+  if (needsRebuild) {
+    const selectIdempotencyKey = columns.has('idempotency_key') ? 'idempotency_key' : 'NULL';
+    const selectVisaId = columns.has('visa_id') ? 'visa_id' : 'NULL';
+    const selectEnvironment = columns.has('environment') ? 'environment' : "COALESCE(mode, 'sandbox')";
+    const selectVerifiedAt = columns.has('verified_at') ? 'verified_at' : 'NULL';
+
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec('BEGIN TRANSACTION;');
+    try {
+      db.exec(`
+        CREATE TABLE payments_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          audit_id INTEGER REFERENCES audits(id) ON DELETE SET NULL,
+          transaction_id TEXT NOT NULL UNIQUE,
+          idempotency_key TEXT UNIQUE,
+          service_name TEXT NOT NULL,
+          amount TEXT NOT NULL,
+          currency TEXT NOT NULL,
+          customer_name TEXT,
+          customer_email TEXT,
+          customer_phone TEXT,
+          provider_reference TEXT UNIQUE,
+          visa_id TEXT,
+          checkout_url TEXT,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'cancelled', 'failed')),
+          mode TEXT NOT NULL CHECK (mode IN ('sandbox', 'production', 'simulated')),
+          environment TEXT NOT NULL DEFAULT 'sandbox',
+          last_status_id INTEGER,
+          verified_at TEXT,
+          error_message TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        INSERT INTO payments_new (
+          id, audit_id, transaction_id, idempotency_key, service_name, amount, currency,
+          customer_name, customer_email, customer_phone, provider_reference, visa_id,
+          checkout_url, status, mode, environment, last_status_id, verified_at,
+          error_message, created_at, updated_at
+        )
+        SELECT
+          id, audit_id, transaction_id, ${selectIdempotencyKey}, service_name, amount, currency,
+          customer_name, customer_email, customer_phone, provider_reference, ${selectVisaId},
+          checkout_url, status, mode, ${selectEnvironment}, last_status_id, ${selectVerifiedAt},
+          error_message, created_at, updated_at
+        FROM payments;
+
+        DROP TABLE payments;
+        ALTER TABLE payments_new RENAME TO payments;
+        CREATE INDEX IF NOT EXISTS idx_payments_created_at ON payments(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_payments_provider_ref ON payments(provider_reference);
+      `);
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+
+  // Safely append optional billing & official SkipCash metadata columns if absent
+  const refreshedColumns = new Set(
+    db
+      .prepare('PRAGMA table_info(payments)')
+      .all()
+      .map((col) => col.name),
+  );
+  const extraColumns = [
+    ['uid', 'TEXT'],
+    ['subject', 'TEXT'],
+    ['description', 'TEXT'],
+    ['custom1', 'TEXT'],
+    ['street', 'TEXT'],
+    ['city', 'TEXT'],
+    ['state', 'TEXT'],
+    ['country', 'TEXT'],
+    ['postal_code', 'TEXT'],
+    ['return_url', 'TEXT'],
+  ];
+  for (const [colName, colType] of extraColumns) {
+    if (!refreshedColumns.has(colName)) {
+      db.exec(`ALTER TABLE payments ADD COLUMN ${colName} ${colType};`);
+    }
+  }
 }

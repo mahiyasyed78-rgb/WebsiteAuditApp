@@ -2,8 +2,6 @@ import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   SearchCheck,
-  Users,
-  MessageSquare,
   CreditCard,
   Loader2,
   RefreshCw,
@@ -11,6 +9,7 @@ import {
   Clock,
   CheckCircle2,
   XCircle,
+  Bell,
 } from 'lucide-react';
 import { api } from '../api/client.js';
 import StatusBadge from '../components/StatusBadge.jsx';
@@ -59,17 +58,19 @@ export default function DashboardPage() {
     totalAudits: 0,
     successfulAudits: 0,
     totalLeads: 0,
-    totalMessages: 0,
-    successfulMessages: 0,
-    failedMessages: 0,
+    totalEmails: 0,
+    sentEmails: 0,
+    failedEmails: 0,
+    pendingEmails: 0,
     totalPayments: 0,
     pendingPayments: 0,
     paidPayments: 0,
+    cancelledPayments: 0,
     failedPayments: 0,
   };
   const integrations = data?.integrations || {
-    whatsappMode: 'mock',
-    skipcashMode: 'simulated',
+    skipcashMode: 'sandbox',
+    skipcashConfigured: false,
     extendedAuditPrice: '49.00',
     currency: 'QAR',
   };
@@ -81,10 +82,14 @@ export default function DashboardPage() {
         <div>
           <h1 className="page-title">Dashboard</h1>
           <p className="page-subtitle">
-            Overview of basic website metadata audits, leads, WhatsApp follow-ups, and Extended Audit payment orders.
+            Overview of website audits, email notifications, and Extended Audit payment orders.
           </p>
         </div>
         <div className="btn-row">
+          <Link to="/notifications" className="btn btn-secondary">
+            <Bell size={16} />
+            Notification Settings
+          </Link>
           <button type="button" className="btn btn-secondary" onClick={loadDashboard}>
             <RefreshCw size={16} />
             Refresh
@@ -98,12 +103,11 @@ export default function DashboardPage() {
 
       {error && <FeedbackBanner variant="danger">{error}</FeedbackBanner>}
 
-      {(integrations.whatsappMode === 'mock' || integrations.skipcashMode === 'simulated') && (
+      {!integrations.skipcashConfigured && (
         <FeedbackBanner variant="warning">
-          <strong>Demo / Sandbox Notice:</strong>{' '}
-          {integrations.whatsappMode === 'mock' && 'WhatsApp is running in Mock Mode (no real messages sent). '}
-          {integrations.skipcashMode === 'simulated' &&
-            'SkipCash payments are running in Simulated Payment Mode (no real transactions or cards).'}
+          <strong>Configuration Notice:</strong>{' '}
+          {!integrations.skipcashConfigured &&
+            'SkipCash credentials are not configured in backend/.env yet (live payments are disabled until configured).'}
         </FeedbackBanner>
       )}
 
@@ -119,21 +123,12 @@ export default function DashboardPage() {
 
         <div className="stat-card">
           <div className="stat-top">
-            <span>Total Leads</span>
-            <Users size={17} />
+            <span>Total Emails Sent</span>
+            <Bell size={17} />
           </div>
-          <div className="stat-value">{stats.totalLeads}</div>
-          <div className="stat-meta">Saved with test phone numbers</div>
-        </div>
-
-        <div className="stat-card">
-          <div className="stat-top">
-            <span>WhatsApp Attempts</span>
-            <MessageSquare size={17} />
-          </div>
-          <div className="stat-value">{stats.totalMessages}</div>
+          <div className="stat-value">{stats.totalEmails || 0}</div>
           <div className="stat-meta">
-            {stats.successfulMessages} successful · {stats.failedMessages} failed
+            {stats.sentEmails || 0} sent · {stats.failedEmails || 0} failed · {stats.pendingEmails || 0} pending
           </div>
         </div>
 
@@ -168,11 +163,13 @@ export default function DashboardPage() {
 
         <div className="stat-card">
           <div className="stat-top">
-            <span>Failed Payments</span>
+            <span>Failed / Cancelled</span>
             <XCircle size={17} />
           </div>
-          <div className="stat-value">{stats.failedPayments}</div>
-          <div className="stat-meta">Failed / canceled / rejected</div>
+          <div className="stat-value">{stats.failedPayments + (stats.cancelledPayments || 0)}</div>
+          <div className="stat-meta">
+            {stats.failedPayments} failed · {stats.cancelledPayments || 0} cancelled
+          </div>
         </div>
       </section>
 
@@ -180,7 +177,7 @@ export default function DashboardPage() {
         <div className="card-header">
           <div>
             <h2 className="card-title">Recent Activity</h2>
-            <p className="card-description">Latest audit runs, WhatsApp follow-up attempts, and payment updates stored in SQLite.</p>
+            <p className="card-description">Latest audit runs and payment updates stored in SQLite.</p>
           </div>
           <Link to="/history" className="btn btn-secondary btn-sm">
             View Audit History <ArrowRight size={14} />
@@ -191,7 +188,7 @@ export default function DashboardPage() {
           <div className="empty-state">
             <SearchCheck size={32} />
             <div className="empty-state-title">No activity yet</div>
-            <p>Run your first website audit to start tracking metadata inspections, leads, and payment orders.</p>
+            <p>Run your first website audit to start tracking metadata inspections and payment orders.</p>
             <Link to="/audit/new" className="btn btn-primary">
               Run First Audit
             </Link>
@@ -231,8 +228,8 @@ export default function DashboardPage() {
                           Open
                         </Link>
                       )}
-                      {item.type === 'whatsapp' && (
-                        <Link to="/leads" className="btn btn-secondary btn-sm">
+                      {item.type === 'email' && (
+                        <Link to="/emails" className="btn btn-secondary btn-sm">
                           View
                         </Link>
                       )}

@@ -4,13 +4,14 @@ import {
   LayoutDashboard,
   SearchCheck,
   History,
-  MessageSquare,
   CreditCard,
   FileText,
   Menu,
   X,
   Globe,
   ClipboardList,
+  Bell,
+  Mail,
 } from 'lucide-react';
 import { api } from '../api/client.js';
 
@@ -19,14 +20,20 @@ const NAV_ITEMS = [
   { to: '/audit/new', label: 'New Website Audit', icon: SearchCheck },
   { to: '/audits/latest', label: 'Audit Results', icon: ClipboardList },
   { to: '/history', label: 'Audit History', icon: History },
-  { to: '/leads', label: 'Lead Follow-up', icon: MessageSquare },
+  { to: '/emails', label: 'Email History', icon: Mail },
   { to: '/payments', label: 'Payments', icon: CreditCard },
+  { to: '/notifications', label: 'Notifications', icon: Bell },
   { to: '/outreach', label: 'Outreach Drafts', icon: FileText },
 ];
 
 export default function Layout({ children }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [modes, setModes] = useState({ whatsappMode: 'mock', skipcashMode: 'simulated' });
+  const [modes, setModes] = useState({
+    skipcashMode: 'sandbox',
+    skipcashConfigured: null,
+    skipcashBackendAvailable: true,
+    skipcashConfigurationErrors: [],
+  });
   const location = useLocation();
 
   useEffect(() => {
@@ -35,21 +42,55 @@ export default function Layout({ children }) {
 
   useEffect(() => {
     let active = true;
-    api
-      .getHealth()
-      .then((res) => {
+    let inFlight = false;
+
+    async function refreshSkipCashStatus() {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const res = await api.getHealth();
         if (active) {
           setModes({
-            whatsappMode: res.whatsappMode || 'mock',
-            skipcashMode: res.skipcashMode || 'simulated',
+            skipcashMode: res.skipcashEnvironment || res.skipcashMode || 'sandbox',
+            skipcashConfigured: Boolean(res.skipcashConfigured),
+            skipcashBackendAvailable: true,
+            skipcashConfigurationErrors: Array.isArray(res.skipcashConfigurationErrors)
+              ? res.skipcashConfigurationErrors
+              : [],
           });
         }
-      })
-      .catch(() => {});
+      } catch {
+        if (active) {
+          setModes((current) => ({
+            ...current,
+            skipcashConfigured: null,
+            skipcashBackendAvailable: false,
+            skipcashConfigurationErrors: [],
+          }));
+        }
+      } finally {
+        inFlight = false;
+      }
+    }
+
+    const refreshOnFocus = () => {
+      void refreshSkipCashStatus();
+    };
+    const refreshOnVisibility = () => {
+      if (document.visibilityState === 'visible') refreshOnFocus();
+    };
+    void refreshSkipCashStatus();
+    const intervalId = window.setInterval(refreshOnFocus, 30_000);
+    window.addEventListener('focus', refreshOnFocus);
+    document.addEventListener('visibilitychange', refreshOnVisibility);
+
     return () => {
       active = false;
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', refreshOnFocus);
+      document.removeEventListener('visibilitychange', refreshOnVisibility);
     };
-  }, []);
+  }, [location.pathname]);
 
   return (
     <div className="app-shell">
@@ -66,7 +107,7 @@ export default function Layout({ children }) {
           </div>
           <div>
             <div className="brand-title">WebsiteAuditApp</div>
-            <div className="brand-subtitle">Metadata &amp; Lead Follow-up</div>
+            <div className="brand-subtitle">Website Audit &amp; Reports</div>
           </div>
         </div>
 
@@ -86,15 +127,20 @@ export default function Layout({ children }) {
 
         <div className="sidebar-footer">
           <div className="sidebar-footer-row">
-            <span>WhatsApp</span>
-            <span className={`mode-chip ${modes.whatsappMode === 'live' ? 'live' : 'mock'}`}>
-              {modes.whatsappMode === 'live' ? 'Cloud API' : 'Mock Mode'}
-            </span>
-          </div>
-          <div className="sidebar-footer-row">
             <span>SkipCash</span>
-            <span className={`mode-chip ${modes.skipcashMode === 'sandbox' ? 'live' : 'mock'}`}>
-              {modes.skipcashMode === 'sandbox' ? 'Sandbox' : 'Simulated'}
+            <span
+              className={`mode-chip ${modes.skipcashConfigured ? 'live' : 'mock'}`}
+              title={modes.skipcashConfigurationErrors.join(' ')}
+            >
+              {!modes.skipcashBackendAvailable
+                ? 'Backend Unavailable'
+                : modes.skipcashConfigured === null
+                  ? 'Checking...'
+                  : !modes.skipcashConfigured
+                    ? 'Not Configured'
+                    : modes.skipcashMode === 'production'
+                      ? 'Production'
+                      : 'Sandbox'}
             </span>
           </div>
         </div>

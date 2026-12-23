@@ -6,11 +6,17 @@ const STATUS_MAP = {
   accepted: { label: 'API Accepted', cls: 'badge-info' },
   mock_sent: { label: 'Mock Sent', cls: 'badge-warning' },
   pending: { label: 'Pending', cls: 'badge-warning' },
+  cancelled: { label: 'Cancelled', cls: 'badge-neutral' },
+  canceled: { label: 'Cancelled', cls: 'badge-neutral' },
   failed: { label: 'Failed', cls: 'badge-danger' },
   mock: { label: 'Mock Mode', cls: 'badge-warning' },
   simulated: { label: 'Simulated', cls: 'badge-warning' },
   sandbox: { label: 'Sandbox', cls: 'badge-info' },
+  production: { label: 'Production', cls: 'badge-success' },
   live: { label: 'Live API', cls: 'badge-success' },
+  sent: { label: 'Sent', cls: 'badge-success' },
+  skipped: { label: 'Skipped', cls: 'badge-neutral' },
+  disconnected: { label: 'Not Configured', cls: 'badge-neutral' },
 };
 
 export default function StatusBadge({ status, label }) {

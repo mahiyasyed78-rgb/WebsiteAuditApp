@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   CreditCard,
   Loader2,
@@ -8,6 +8,7 @@ import {
   ExternalLink,
   Copy,
   Check,
+  Eye,
 } from 'lucide-react';
 import { api } from '../api/client.js';
 import StatusBadge from '../components/StatusBadge.jsx';
@@ -20,6 +21,18 @@ function formatDateTime(value) {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
+function isSafeExternalUrl(url) {
+  if (!url) return false;
+  return /^https?:\/\//i.test(String(url).trim());
+}
+
+function createIdempotencyKey() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `idem-${crypto.randomUUID()}`;
+  }
+  return `idem-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export default function PaymentsPage() {
   const [searchParams] = useSearchParams();
   const initialAuditId = searchParams.get('auditId') || '';
@@ -28,22 +41,34 @@ export default function PaymentsPage() {
     serviceName: 'Extended Website Audit',
     amount: '49.00',
     currency: 'QAR',
-    mode: 'simulated',
-    sandboxEndpoint: 'https://skipcashtest.azurewebsites.net/api/v1/payments',
+    mode: 'sandbox',
+    environment: 'sandbox',
+    isConfigured: false,
+    hasClientId: false,
+    hasWebhookKey: false,
+    configurationErrors: [],
   });
   const [audits, setAudits] = useState([]);
   const [payments, setPayments] = useState([]);
   const [loading, setLoading] = useState(true);
 
   const [auditId, setAuditId] = useState(initialAuditId);
-  const [customerName, setCustomerName] = useState('Test Customer');
-  const [customerEmail, setCustomerEmail] = useState('test.customer@example.com');
-  const [customerPhone, setCustomerPhone] = useState('0097455500000');
+  const [firstName, setFirstName] = useState('');
+  const [lastName, setLastName] = useState('');
+  const [email, setEmail] = useState('');
+  const [phone, setPhone] = useState('');
+  const [street, setStreet] = useState('');
+  const [city, setCity] = useState('');
+  const [stateRegion, setStateRegion] = useState('');
+  const [country, setCountry] = useState('QA');
+  const [postalCode, setPostalCode] = useState('');
+  const [idempotencyKey, setIdempotencyKey] = useState(createIdempotencyKey);
 
   const [submitting, setSubmitting] = useState(false);
+  const [redirecting, setRedirecting] = useState(false);
   const [busyPaymentId, setBusyPaymentId] = useState(null);
   const [feedback, setFeedback] = useState(null);
-  const [apiSpec, setApiSpec] = useState(null);
+  const [latestOrder, setLatestOrder] = useState(null);
   const [copiedId, setCopiedId] = useState(null);
 
   async function loadAll() {
@@ -68,21 +93,78 @@ export default function PaymentsPage() {
     loadAll();
   }, []);
 
-  async function handleCreatePayment(event) {
+  function resetIdempotencyKey() {
+    setIdempotencyKey(createIdempotencyKey());
+  }
+
+  async function handlePayNow(event) {
     event.preventDefault();
+    if (submitting || redirecting) return;
     setFeedback(null);
+
+    // Read DOM values as a fallback so browser autofill / extensions that skip onChange still submit properly
+    const formData = new FormData(event.currentTarget);
+    const resolvedFirstName = (firstName || String(formData.get('firstName') || '')).trim();
+    const resolvedLastName = (lastName || String(formData.get('lastName') || '')).trim();
+    const resolvedEmail = (email || String(formData.get('email') || '')).trim();
+    const resolvedPhone = (phone || String(formData.get('phone') || '')).trim();
+    const resolvedStreet = (street || String(formData.get('street') || '')).trim();
+    const resolvedCity = (city || String(formData.get('city') || '')).trim();
+    const resolvedState = (stateRegion || String(formData.get('state') || '')).trim();
+    const resolvedCountry = (country || String(formData.get('country') || '')).trim().toUpperCase();
+    const resolvedPostalCode = (postalCode || String(formData.get('postalCode') || '')).trim();
+    const customerName = [resolvedFirstName, resolvedLastName].filter(Boolean).join(' ').trim();
+
+    if (!resolvedFirstName) {
+      setFeedback({
+        variant: 'danger',
+        text: 'Please enter your First Name before clicking Pay Now (placeholder text is not submitted).',
+      });
+      return;
+    }
+    if (!resolvedEmail) {
+      setFeedback({
+        variant: 'danger',
+        text: 'Please enter your Email Address before clicking Pay Now.',
+      });
+      return;
+    }
+
     setSubmitting(true);
     try {
-      const res = await api.createPayment({
+      const payload = {
         auditId: auditId ? Number(auditId) : null,
-        customerName: customerName.trim(),
-        customerEmail: customerEmail.trim(),
-        customerPhone: customerPhone.trim() || undefined,
-      });
-      if (res.apiRequestStructure) setApiSpec(res.apiRequestStructure);
+        amount: config.amount,
+        firstName: resolvedFirstName,
+        lastName: resolvedLastName || undefined,
+        customerName: customerName || undefined,
+        email: resolvedEmail,
+        phone: resolvedPhone || undefined,
+        street: resolvedStreet || undefined,
+        city: resolvedCity || undefined,
+        state: resolvedState || undefined,
+        country: resolvedCountry || undefined,
+        postalCode: resolvedPostalCode || undefined,
+      };
+
+      const res = await api.createPayment(payload, idempotencyKey);
+      const payUrl = res.payUrl || res.payment?.checkout_url;
+      setLatestOrder(res.payment);
+      resetIdempotencyKey();
+
+      if (payUrl && isSafeExternalUrl(payUrl)) {
+        setRedirecting(true);
+        setFeedback({
+          variant: 'info',
+          text: 'SkipCash payment session created. Redirecting you to the hosted SkipCash checkout page...',
+        });
+        window.location.assign(payUrl);
+        return;
+      }
+
       setFeedback({
-        variant: res.mode === 'simulated' ? 'warning' : 'success',
-        text: res.note || 'Payment order created in Pending state.',
+        variant: 'warning',
+        text: res.note || 'Payment order created, awaiting SkipCash checkout URL.',
       });
       await loadAll();
     } catch (err) {
@@ -93,20 +175,25 @@ export default function PaymentsPage() {
     }
   }
 
-  async function handleSimulate(paymentId, statusId) {
+  async function handleVerify(paymentId) {
     setBusyPaymentId(paymentId);
     setFeedback(null);
     try {
-      const res = await api.simulatePaymentStatus(paymentId, statusId);
+      const res = await api.verifyPayment(paymentId);
       setFeedback({
-        variant: res.duplicate ? 'info' : 'success',
-        text: res.duplicate
-          ? `Idempotency verified: ${res.message} (duplicate count: ${res.event?.duplicate_count})`
-          : res.message,
+        variant:
+          res.payment.status === 'paid'
+            ? 'success'
+            : res.payment.status === 'failed'
+              ? 'danger'
+              : res.payment.status === 'cancelled'
+                ? 'warning'
+                : 'info',
+        text: res.message,
       });
       await loadAll();
     } catch (err) {
-      setFeedback({ variant: 'danger', text: err.message || 'Failed to process simulated notification.' });
+      setFeedback({ variant: 'danger', text: err.message || 'Failed to verify payment.' });
     } finally {
       setBusyPaymentId(null);
     }
@@ -119,19 +206,21 @@ export default function PaymentsPage() {
     });
   }
 
+  const envLabel = config.environment === 'production' ? 'Production' : 'Sandbox';
+
   return (
     <div>
       <div className="page-header">
         <div>
           <h1 className="page-title">Extended Audit Payments</h1>
           <p className="page-subtitle">
-            Fixed-price SkipCash sandbox integration with HMAC-SHA256 verification and idempotent webhook handling.
+            Official SkipCash Payment Gateway checkout with HMAC-SHA256 authentication, hosted redirect, webhook verification, and backend status checks.
           </p>
         </div>
         <div className="btn-row">
           <StatusBadge
-            status={config.mode}
-            label={config.mode === 'sandbox' ? 'SkipCash Sandbox' : 'Simulated Payment Mode'}
+            status={config.isConfigured ? config.environment : 'pending'}
+            label={config.isConfigured ? `SkipCash ${envLabel}` : 'Setup Required'}
           />
           <button type="button" className="btn btn-secondary btn-sm" onClick={loadAll}>
             <RefreshCw size={15} /> Refresh
@@ -139,82 +228,286 @@ export default function PaymentsPage() {
         </div>
       </div>
 
-      {config.mode === 'simulated' ? (
+      {!config.isConfigured ? (
         <FeedbackBanner variant="warning">
-          <strong>Simulated Payment Mode Active:</strong> SkipCash sandbox credentials are not configured in{' '}
-          <span className="mono">backend/.env</span>. Orders are persisted in SQLite as <strong>Pending</strong>. Use the
-          simulation buttons below to trigger the exact same idempotent notification handler that processes verified
-          SkipCash webhooks. No real payment cards or funds are used.
+          <strong>SkipCash NOT CONFIGURED:</strong>{' '}
+          {config.configurationErrors?.length > 0 ? (
+            <ul style={{ margin: '8px 0 0 20px' }}>
+              {config.configurationErrors.map((issue) => <li key={issue}>{issue}</li>)}
+            </ul>
+          ) : (
+            <>Check the SkipCash settings in <span className="mono">backend/.env</span> and restart the backend.</>
+          )}{' '}
+          Mock/simulated payments are disabled.
         </FeedbackBanner>
       ) : (
         <FeedbackBanner variant="info">
-          <strong>SkipCash Sandbox Mode:</strong> Payments stay <strong>Pending</strong> until a cryptographically
-          verified <span className="mono">POST /api/payments/notification</span> webhook confirms Paid or Failed. Return
-          URLs never mark an order Paid.
+          <strong>SkipCash {envLabel} Mode Active:</strong> Clicking <strong>Pay Now</strong> creates a signed{' '}
+          <span className="mono">POST /api/v1/payments</span> request on the backend and redirects you to SkipCash&apos;s
+          hosted checkout page. Orders are marked <strong>Paid</strong> only after trusted webhook or server-side verification.
+        </FeedbackBanner>
+      )}
+
+      {config.isConfigured && (!config.hasClientId || !config.hasWebhookKey) && (
+        <FeedbackBanner variant="warning">
+          <strong>Incomplete Verification Config:</strong>{' '}
+          {!config.hasClientId && (
+            <>
+              <span className="mono">SKIPCASH_CLIENT_ID</span> is missing (required for{' '}
+              <span className="mono">GET /api/v1/payments/&#123;id&#125;</span> verification).{' '}
+            </>
+          )}
+          {!config.hasWebhookKey && (
+            <>
+              <span className="mono">SKIPCASH_WEBHOOK_KEY</span> is missing (required for verifying incoming webhooks).
+            </>
+          )}
         </FeedbackBanner>
       )}
 
       {feedback && <FeedbackBanner variant={feedback.variant}>{feedback.text}</FeedbackBanner>}
 
+      {latestOrder && (
+        <div className="card payment-summary-banner">
+          <div>
+            <div style={{ fontSize: '0.78rem', fontWeight: 600, textTransform: 'uppercase', color: 'var(--text-muted)' }}>
+              Latest Transaction
+            </div>
+            <div style={{ marginTop: 4, fontWeight: 700, fontSize: '1.05rem' }}>
+              {latestOrder.currency} {latestOrder.amount} — <span className="mono">{latestOrder.transaction_id}</span>
+            </div>
+            <div style={{ marginTop: 4, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+              <StatusBadge status={latestOrder.status} />
+              <StatusBadge status={latestOrder.environment || latestOrder.mode} />
+              {latestOrder.provider_reference && (
+                <span className="mono" style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                  SkipCash ID: {latestOrder.provider_reference}
+                </span>
+              )}
+            </div>
+          </div>
+          <div className="btn-row">
+            {isSafeExternalUrl(latestOrder.checkout_url) && (
+              <a
+                href={latestOrder.checkout_url}
+                className="btn btn-primary btn-sm"
+              >
+                Continue to SkipCash Checkout <ExternalLink size={13} />
+              </a>
+            )}
+            <Link to={`/payments/status/${encodeURIComponent(latestOrder.transaction_id)}`} className="btn btn-secondary btn-sm">
+              <Eye size={14} /> View Payment Status
+            </Link>
+          </div>
+        </div>
+      )}
+
       <div className="card">
         <div className="price-highlight">
           <div>
             <div style={{ fontSize: '0.78rem', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--primary)' }}>
-              Fictional Fixed-Price Service
+              Fixed-Price Service Package
             </div>
             <h2 style={{ margin: '4px 0 4px', fontSize: '1.25rem' }}>{config.serviceName}</h2>
             <p style={{ margin: 0, fontSize: '0.9rem', color: 'var(--text-secondary)' }}>
-              Simulated premium package including deeper review notes, tag recommendations, and priority follow-up.
+              Extended website review notes, metadata tag recommendations, and priority follow-up support.
             </p>
           </div>
           <div style={{ textAlign: 'right' }}>
             <div className="price-amount">
               {config.currency} {config.amount}
             </div>
-            <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>One-time sandbox test charge</div>
+            <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+              One-time SkipCash {envLabel.toLowerCase()} payment
+            </div>
           </div>
         </div>
 
-        <form onSubmit={handleCreatePayment} className="form-stack">
+        <form onSubmit={handlePayNow} className="form-stack">
+          <div style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: -6 }}>
+            Billing Details
+          </div>
+
           <div className="form-row">
             <div className="form-group">
-              <label htmlFor="pay-name" className="form-label">
-                Customer Name (fictional)
+              <label htmlFor="pay-first-name" className="form-label">
+                First Name *
               </label>
               <input
-                id="pay-name"
+                id="pay-first-name"
+                name="firstName"
                 type="text"
+                autoComplete="given-name"
                 className="input"
-                value={customerName}
-                onChange={(e) => setCustomerName(e.target.value)}
+                placeholder="John"
+                value={firstName}
+                onChange={(e) => {
+                  setFirstName(e.target.value);
+                  resetIdempotencyKey();
+                }}
                 required
               />
             </div>
 
             <div className="form-group">
+              <label htmlFor="pay-last-name" className="form-label">
+                Last Name *
+              </label>
+              <input
+                id="pay-last-name"
+                name="lastName"
+                type="text"
+                autoComplete="family-name"
+                className="input"
+                placeholder="Doe"
+                value={lastName}
+                onChange={(e) => {
+                  setLastName(e.target.value);
+                  resetIdempotencyKey();
+                }}
+                required
+              />
+            </div>
+          </div>
+
+          <div className="form-row">
+            <div className="form-group">
               <label htmlFor="pay-email" className="form-label">
-                Test Email
+                Email Address *
               </label>
               <input
                 id="pay-email"
+                name="email"
                 type="email"
+                autoComplete="email"
                 className="input"
-                value={customerEmail}
-                onChange={(e) => setCustomerEmail(e.target.value)}
+                placeholder="john.doe@example.com"
+                value={email}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  resetIdempotencyKey();
+                }}
                 required
               />
             </div>
 
             <div className="form-group">
               <label htmlFor="pay-phone" className="form-label">
-                Test Phone
+                Phone Number *
               </label>
               <input
                 id="pay-phone"
+                name="phone"
                 type="tel"
+                autoComplete="tel"
                 className="input"
-                value={customerPhone}
-                onChange={(e) => setCustomerPhone(e.target.value)}
+                placeholder="+97455501234"
+                value={phone}
+                onChange={(e) => {
+                  setPhone(e.target.value);
+                  resetIdempotencyKey();
+                }}
+                required
+              />
+            </div>
+          </div>
+
+          <div className="form-row">
+            <div className="form-group">
+              <label htmlFor="pay-street" className="form-label">
+                Street Address
+              </label>
+              <input
+                id="pay-street"
+                name="street"
+                type="text"
+                autoComplete="street-address"
+                className="input"
+                placeholder="Al Sadd Street"
+                value={street}
+                onChange={(e) => {
+                  setStreet(e.target.value);
+                  resetIdempotencyKey();
+                }}
+              />
+            </div>
+
+            <div className="form-group">
+              <label htmlFor="pay-city" className="form-label">
+                City
+              </label>
+              <input
+                id="pay-city"
+                name="city"
+                type="text"
+                autoComplete="address-level2"
+                className="input"
+                placeholder="Doha"
+                value={city}
+                onChange={(e) => {
+                  setCity(e.target.value);
+                  resetIdempotencyKey();
+                }}
+              />
+            </div>
+          </div>
+
+          <div className="form-row">
+            <div className="form-group">
+              <label htmlFor="pay-state" className="form-label">
+                State / Region
+              </label>
+              <input
+                id="pay-state"
+                name="state"
+                type="text"
+                autoComplete="address-level1"
+                className="input"
+                placeholder="QA"
+                value={stateRegion}
+                onChange={(e) => {
+                  setStateRegion(e.target.value);
+                  resetIdempotencyKey();
+                }}
+              />
+            </div>
+
+            <div className="form-group">
+              <label htmlFor="pay-country" className="form-label">
+                Country (2-letter ISO)
+              </label>
+              <input
+                id="pay-country"
+                name="country"
+                type="text"
+                autoComplete="country"
+                className="input"
+                maxLength={2}
+                placeholder="QA"
+                value={country}
+                onChange={(e) => {
+                  setCountry(e.target.value.toUpperCase());
+                  resetIdempotencyKey();
+                }}
+              />
+            </div>
+
+            <div className="form-group">
+              <label htmlFor="pay-postal" className="form-label">
+                Postal Code
+              </label>
+              <input
+                id="pay-postal"
+                name="postalCode"
+                type="text"
+                autoComplete="postal-code"
+                className="input"
+                placeholder="00000"
+                value={postalCode}
+                onChange={(e) => {
+                  setPostalCode(e.target.value);
+                  resetIdempotencyKey();
+                }}
               />
             </div>
           </div>
@@ -227,7 +520,10 @@ export default function PaymentsPage() {
               id="pay-audit"
               className="select"
               value={auditId}
-              onChange={(e) => setAuditId(e.target.value)}
+              onChange={(e) => {
+                setAuditId(e.target.value);
+                resetIdempotencyKey();
+              }}
             >
               <option value="">None selected</option>
               {audits.map((a) => (
@@ -239,22 +535,26 @@ export default function PaymentsPage() {
           </div>
 
           <div className="btn-row">
-            <button type="submit" className="btn btn-primary" disabled={submitting}>
-              {submitting ? (
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={!config.isConfigured || submitting || redirecting}
+            >
+              {submitting || redirecting ? (
                 <>
                   <Loader2 size={16} className="spinner" />
-                  Initiating Order...
+                  {redirecting ? 'Redirecting to SkipCash...' : 'Creating Payment Request...'}
                 </>
               ) : (
                 <>
                   <CreditCard size={16} />
-                  Initiate Extended Audit Payment
+                  Pay Now — {config.currency} {config.amount}
                 </>
               )}
             </button>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.82rem', color: 'var(--text-muted)' }}>
               <ShieldCheck size={15} color="#047857" />
-              Card details are never collected by this app.
+              Amount verified server-side. Hosted checkout keeps card details off this app.
             </span>
           </div>
         </form>
@@ -263,9 +563,9 @@ export default function PaymentsPage() {
       <div className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">Payment Orders</h2>
+            <h2 className="card-title">Payment Transactions</h2>
             <p className="card-description">
-              Orders persist in SQLite. Duplicate webhook notifications are acknowledged without repeating state changes.
+              Orders stored in SQLite. Duplicate requests and replayed webhooks are acknowledged safely without repeating state changes.
             </p>
           </div>
         </div>
@@ -279,7 +579,7 @@ export default function PaymentsPage() {
           <div className="empty-state">
             <CreditCard size={32} />
             <div className="empty-state-title">No payment orders yet</div>
-            <p>Initiate an Extended Audit payment above to create your first pending order.</p>
+            <p>Submit billing details and click Pay Now to create a SkipCash payment order.</p>
           </div>
         ) : (
           <div className="table-wrap">
@@ -287,10 +587,10 @@ export default function PaymentsPage() {
               <thead>
                 <tr>
                   <th>ID</th>
-                  <th>Provider Reference</th>
+                  <th>Transaction / Payment Ref</th>
                   <th>Amount</th>
                   <th>Status</th>
-                  <th>Mode</th>
+                  <th>Environment</th>
                   <th>Events / Dupes</th>
                   <th>Updated</th>
                   <th>Actions</th>
@@ -324,7 +624,7 @@ export default function PaymentsPage() {
                         <StatusBadge status={payment.status} />
                       </td>
                       <td>
-                        <StatusBadge status={payment.mode} />
+                        <StatusBadge status={payment.environment || payment.mode} />
                       </td>
                       <td className="mono">
                         {payment.event_count || 0} / {payment.duplicate_event_count || 0}
@@ -332,37 +632,26 @@ export default function PaymentsPage() {
                       <td>{formatDateTime(payment.updated_at)}</td>
                       <td>
                         <div className="btn-row">
-                          {payment.checkout_url && (
-                            <a
-                              href={payment.checkout_url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="btn btn-secondary btn-sm"
-                            >
-                              Open Pay URL <ExternalLink size={12} />
+                          <Link
+                            to={`/payments/status/${encodeURIComponent(payment.transaction_id)}`}
+                            className="btn btn-secondary btn-sm"
+                          >
+                            <Eye size={13} /> Status
+                          </Link>
+                          {payment.status === 'pending' && isSafeExternalUrl(payment.checkout_url) && (
+                            <a href={payment.checkout_url} className="btn btn-secondary btn-sm">
+                              Pay URL <ExternalLink size={12} />
                             </a>
                           )}
-                          {payment.mode === 'simulated' && (
-                            <>
-                              <button
-                                type="button"
-                                className="btn btn-success btn-sm"
-                                disabled={isBusy}
-                                onClick={() => handleSimulate(payment.id, 2)}
-                                title="Simulate SkipCash StatusId=2 (Paid) webhook — click twice to test idempotency"
-                              >
-                                Simulate Paid
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-danger-outline btn-sm"
-                                disabled={isBusy}
-                                onClick={() => handleSimulate(payment.id, 4)}
-                                title="Simulate SkipCash StatusId=4 (Failed) webhook"
-                              >
-                                Simulate Failed
-                              </button>
-                            </>
+                          {(payment.mode === 'sandbox' || payment.mode === 'production') && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              disabled={isBusy}
+                              onClick={() => handleVerify(payment.id)}
+                            >
+                              {isBusy ? <Loader2 size={12} className="spinner" /> : <ShieldCheck size={12} />} Verify
+                            </button>
                           )}
                         </div>
                       </td>
@@ -374,19 +663,6 @@ export default function PaymentsPage() {
           </div>
         )}
       </div>
-
-      {apiSpec && (
-        <div className="card">
-          <h2 className="card-title" style={{ marginBottom: 8 }}>
-            Official SkipCash Request Structure
-          </h2>
-          <p className="card-description" style={{ marginBottom: 12 }}>
-            Endpoint: <span className="mono">{config.sandboxEndpoint}</span>. Authorization uses Base64 HMAC-SHA256
-            over the strictly ordered non-empty fields.
-          </p>
-          <pre className="code-block">{JSON.stringify(apiSpec, null, 2)}</pre>
-        </div>
-      )}
     </div>
   );
 }

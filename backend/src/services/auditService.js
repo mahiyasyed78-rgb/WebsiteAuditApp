@@ -186,6 +186,7 @@ function requestSingleHop(target, options) {
             statusCode,
             url: url.toString(),
             contentType: String(res.headers['content-type'] || ''),
+            headers: res.headers || {},
             body: decodedBuffer.toString('utf8'),
           });
         });
@@ -294,6 +295,9 @@ export async function runWebsiteAudit(db, rawUrl, auditConfig, dependencies = {}
     });
 
     const metadata = extractMetadata(response.body, response.url, response.statusCode);
+    if (typeof dependencies.onResponseHeaders === 'function') {
+      dependencies.onResponseHeaders(response.headers || null);
+    }
     const stmt = db.prepare(`
       INSERT INTO audits (
         original_url, final_url, http_status, audit_status, error_message,

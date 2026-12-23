@@ -3,14 +3,15 @@ import { Link, useParams } from 'react-router-dom';
 import {
   Loader2,
   SearchCheck,
-  MessageSquare,
   CreditCard,
+  Mail,
   ArrowLeft,
   ExternalLink,
 } from 'lucide-react';
 import { api } from '../api/client.js';
 import StatusBadge from '../components/StatusBadge.jsx';
 import FeedbackBanner from '../components/FeedbackBanner.jsx';
+import AuditEmailDraft from '../components/AuditEmailDraft.jsx';
 
 function formatDateTime(value) {
   if (!value) return '—';
@@ -43,9 +44,25 @@ function MetadataField({ label, value, isLink = false }) {
 export default function AuditResultsPage() {
   const { id } = useParams();
   const [audit, setAudit] = useState(null);
-  const [related, setRelated] = useState({ leads: [], messages: [], payments: [] });
+  const [findings, setFindings] = useState(null);
+  const [related, setRelated] = useState({ leads: [], emails: [], payments: [] });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+
+  async function refreshAudit(targetId) {
+    try {
+      const res = await api.getAuditById(targetId);
+      setAudit(res.audit);
+      setFindings(res.findings || null);
+      setRelated({
+        leads: res.leads || [],
+        emails: res.emails || [],
+        payments: res.payments || [],
+      });
+    } catch {
+      // ignore transient refresh failure
+    }
+  }
 
   useEffect(() => {
     let active = true;
@@ -68,9 +85,10 @@ export default function AuditResultsPage() {
         const res = await api.getAuditById(targetId);
         if (active) {
           setAudit(res.audit);
+          setFindings(res.findings || null);
           setRelated({
             leads: res.leads || [],
-            messages: res.messages || [],
+            emails: res.emails || [],
             payments: res.payments || [],
           });
         }
@@ -140,9 +158,11 @@ export default function AuditResultsPage() {
           <Link to="/history" className="btn btn-secondary">
             <ArrowLeft size={16} /> History
           </Link>
-          <Link to={`/leads?auditId=${audit.id}`} className="btn btn-primary">
-            <MessageSquare size={16} /> Follow Up Lead
-          </Link>
+          {audit.audit_status === 'success' && (
+            <a href="#audit-email" className="btn btn-primary">
+              <Mail size={16} /> Email Audit Report
+            </a>
+          )}
           <Link to={`/payments?auditId=${audit.id}`} className="btn btn-secondary">
             <CreditCard size={16} /> Order Extended Audit
           </Link>
@@ -180,30 +200,93 @@ export default function AuditResultsPage() {
         </div>
       </div>
 
-      {(related.messages.length > 0 || related.payments.length > 0) && (
+      {findings && (
+        <div className="stats-grid" style={{ marginTop: 20, marginBottom: 0 }}>
+          <div className="stat-card">
+            <div className="stat-top"><span>Overall Score</span></div>
+            <div className="stat-value">{findings.overallScore}/100</div>
+            <div className="stat-meta">{findings.issues?.length || 0} issue(s) detected</div>
+          </div>
+          <div className="stat-card">
+            <div className="stat-top"><span>SEO (Metadata)</span></div>
+            <div className="stat-value">{findings.seoScore}/100</div>
+            <div className="stat-meta">Based on 6 HTML metadata checks</div>
+          </div>
+          <div className="stat-card">
+            <div className="stat-top"><span>Security Check</span></div>
+            <div className="stat-value">
+              {findings.securityScore !== null && findings.securityScore !== undefined
+                ? `${findings.securityScore}/100`
+                : 'N/A'}
+            </div>
+            <div className="stat-meta">HTTPS &amp; response check</div>
+          </div>
+        </div>
+      )}
+
+      {audit.audit_status === 'success' && (
+        <div id="audit-email" style={{ marginTop: 20 }}>
+          <AuditEmailDraft auditId={audit.id} onSent={() => refreshAudit(audit.id)} />
+        </div>
+      )}
+
+      {(related.leads.length > 0 || related.emails.length > 0 || related.payments.length > 0) && (
         <div className="two-col-grid" style={{ marginTop: 20 }}>
           <div className="card">
             <h2 className="card-title" style={{ marginBottom: 12 }}>
-              Linked WhatsApp Attempts ({related.messages.length})
+              Associated Leads ({related.leads.length})
             </h2>
-            {related.messages.length === 0 ? (
-              <p className="card-description">No follow-up messages recorded for this audit yet.</p>
+            {related.leads.length === 0 ? (
+              <p className="card-description">No leads recorded for this audit yet.</p>
             ) : (
               <div className="table-wrap">
                 <table className="table">
                   <thead>
                     <tr>
-                      <th>Status</th>
-                      <th>Mode</th>
-                      <th>Provider ID</th>
+                      <th>Name</th>
+                      <th>Email</th>
+                      <th>Created</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {related.messages.map((m) => (
-                      <tr key={m.id}>
-                        <td><StatusBadge status={m.status} /></td>
-                        <td><StatusBadge status={m.mode} /></td>
-                        <td className="mono">{m.provider_message_id || '—'}</td>
+                    {related.leads.map((l) => (
+                      <tr key={l.id}>
+                        <td style={{ fontWeight: 600 }}>{l.name}</td>
+                        <td className="mono">{l.email}</td>
+                        <td>{formatDateTime(l.created_at)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <div className="card">
+            <div className="card-header" style={{ marginBottom: 12 }}>
+              <h2 className="card-title">Email History ({related.emails.length})</h2>
+              <Link to="/emails" className="btn btn-secondary btn-sm">
+                View All Emails
+              </Link>
+            </div>
+            {related.emails.length === 0 ? (
+              <p className="card-description">No emails sent for this audit yet.</p>
+            ) : (
+              <div className="table-wrap">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>Recipient</th>
+                      <th>Subject</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {related.emails.map((em) => (
+                      <tr key={em.id}>
+                        <td className="mono">{em.recipient}</td>
+                        <td className="url-cell" title={em.subject}>{em.subject}</td>
+                        <td><StatusBadge status={em.status} /></td>
                       </tr>
                     ))}
                   </tbody>

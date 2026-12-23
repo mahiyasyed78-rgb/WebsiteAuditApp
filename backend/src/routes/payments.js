@@ -2,39 +2,190 @@ import express from 'express';
 import { z } from 'zod';
 import { asyncHandler } from '../middleware/errorHandler.js';
 import {
+  SKIPCASH_STATUS_LABELS,
   createExtendedAuditPayment,
+  findPaymentByIdentifier,
+  getSkipCashConfigurationIssues,
+  isConfiguredSkipCash,
   processPaymentNotification,
+  serializePaymentForClient,
+  verifyPaymentWithSkipCash,
 } from '../services/skipcashService.js';
 
-const createPaymentSchema = z.object({
-  auditId: z.number().int().positive().nullable().optional(),
-  customerName: z.string().trim().min(2, 'Customer name is required.').max(120),
-  customerEmail: z.string().trim().email('Please provide a valid email address.').max(160),
-  customerPhone: z
-    .string()
-    .trim()
-    .min(8, 'Please provide a test phone number.')
-    .max(25)
-    .optional(),
-});
+const optionalStr = (max = 200) => z.string().trim().max(max).optional();
 
-const simulateStatusSchema = z.object({
-  statusId: z.union([z.literal(1), z.literal(2), z.literal(4)]),
-});
+function firstNonEmpty(...values) {
+  for (const val of values) {
+    if (val === undefined || val === null) continue;
+    const trimmed = String(val).trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  return undefined;
+}
+
+/**
+ * Normalizes supported customer billing naming conventions (camelCase, snake_case, PascalCase)
+ * into canonical fields BEFORE validation so Zod never strips valid alternative keys.
+ */
+function normalizePaymentInput(rawBody = {}) {
+  const body = rawBody && typeof rawBody === 'object' ? rawBody : {};
+
+  let firstName = firstNonEmpty(body.firstName, body.first_name, body.FirstName);
+  let lastName = firstNonEmpty(body.lastName, body.last_name, body.LastName);
+  let customerName = firstNonEmpty(body.customerName, body.customer_name, body.CustomerName);
+
+  if (!firstName && customerName) {
+    const parts = customerName.split(/\s+/).filter(Boolean);
+    firstName = parts[0];
+    if (!lastName && parts.length > 1) {
+      lastName = parts.slice(1).join(' ');
+    }
+  }
+  if (!customerName && firstName) {
+    customerName = [firstName, lastName].filter(Boolean).join(' ').trim();
+  }
+
+  const email = firstNonEmpty(body.email, body.Email, body.customerEmail, body.customer_email);
+  const phone = firstNonEmpty(body.phone, body.Phone, body.customerPhone, body.customer_phone);
+  const street = firstNonEmpty(body.street, body.Street);
+  const city = firstNonEmpty(body.city, body.City);
+  const state = firstNonEmpty(body.state, body.State);
+  const countryRaw = firstNonEmpty(body.country, body.Country);
+  const country = countryRaw ? countryRaw.toUpperCase() : undefined;
+  const postalCode = firstNonEmpty(body.postalCode, body.postal_code, body.PostalCode);
+  const amount = body.amount ?? body.Amount;
+  const auditId = body.auditId ?? body.audit_id;
+  const idempotencyKey = firstNonEmpty(body.idempotencyKey, body.idempotency_key);
+  const subject = firstNonEmpty(body.subject, body.Subject);
+  const description = firstNonEmpty(body.description, body.Description);
+  const expiryDate = firstNonEmpty(body.expiryDate, body.expiry_date, body.ExpiryDate);
+
+  const normalized = {
+    auditId: auditId === '' || auditId === undefined ? undefined : auditId,
+    amount,
+    idempotencyKey,
+    firstName,
+    lastName,
+    customerName,
+    email,
+    customerEmail: email,
+    phone,
+    customerPhone: phone,
+    street,
+    city,
+    state,
+    country,
+    postalCode,
+    subject,
+    description,
+    expiryDate,
+  };
+
+  for (let i = 1; i <= 10; i += 1) {
+    const lower = `custom${i}`;
+    const upper = `Custom${i}`;
+    const val = firstNonEmpty(body[lower], body[upper]);
+    if (val !== undefined) normalized[lower] = val;
+  }
+
+  return normalized;
+}
+
+const createPaymentSchema = z
+  .object({
+    auditId: z.number().int().positive().nullable().optional(),
+    amount: z.union([z.string(), z.number()]).optional(),
+    idempotencyKey: z.string().trim().min(4).max(120).optional(),
+    customerName: optionalStr(120),
+    firstName: optionalStr(60),
+    lastName: optionalStr(60),
+    customerEmail: z.string().trim().email('Please provide a valid email address.').max(255).optional(),
+    email: z.string().trim().email('Please provide a valid email address.').max(255).optional(),
+    customerPhone: z.string().trim().min(1, 'Please provide a valid phone number.').max(15).optional(),
+    phone: z.string().trim().min(1, 'Please provide a valid phone number.').max(15).optional(),
+    street: optionalStr(60),
+    city: optionalStr(40),
+    state: optionalStr(2),
+    country: z
+      .string()
+      .trim()
+      .regex(/^[A-Za-z]{2}$/, 'Country must be a 2-letter ISO code (e.g. QA).')
+      .optional(),
+    postalCode: optionalStr(5),
+    subject: optionalStr(120),
+    description: optionalStr(500),
+    expiryDate: optionalStr(60),
+    custom1: optionalStr(200),
+    custom2: optionalStr(200),
+    custom3: optionalStr(200),
+    custom4: optionalStr(200),
+    custom5: optionalStr(200),
+    custom6: optionalStr(200),
+    custom7: optionalStr(200),
+    custom8: optionalStr(200),
+    custom9: optionalStr(200),
+    custom10: optionalStr(200),
+  })
+  .superRefine((data, ctx) => {
+    if (!data.firstName) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'First name is required.',
+        path: ['firstName'],
+      });
+    }
+    if (!data.lastName) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Last name is required.',
+        path: ['lastName'],
+      });
+    }
+    if (!data.email) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Email address is required.',
+        path: ['email'],
+      });
+    }
+    if (!data.phone) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Phone number is required.',
+        path: ['phone'],
+      });
+    }
+    const addressLength = [data.street, data.city, data.state, data.country, data.postalCode]
+      .filter(Boolean)
+      .reduce((total, value) => total + value.length, 0);
+    if (addressLength > 50) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Combined billing address fields must not exceed 50 characters.',
+        path: ['street'],
+      });
+    }
+  });
 
 export function createPaymentsRouter({ db, config, paymentDependencies = {} }) {
   const router = express.Router();
 
-  // GET /api/payments/config - Service pricing and integration mode (no secrets)
+  // GET /api/payments/config - Public pricing and integration readiness (NO secrets exposed)
   router.get('/config', (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const isConfigured = isConfiguredSkipCash(config.skipcash);
     res.json({
       serviceName: config.skipcash.serviceName,
       amount: config.skipcash.extendedAuditPrice,
       currency: config.skipcash.currency,
       mode: config.skipcash.mode,
-      hasCredentials: config.skipcash.hasCredentials,
+      environment: config.skipcash.environment,
+      isConfigured,
+      hasCredentials: isConfigured,
+      hasClientId: Boolean(config.skipcash.clientId),
       hasWebhookKey: Boolean(config.skipcash.webhookKey),
-      sandboxEndpoint: `${config.skipcash.baseUrl}/api/v1/payments`,
+      configurationErrors: getSkipCashConfigurationIssues(config.skipcash).map((issue) => issue.message),
+      statuses: SKIPCASH_STATUS_LABELS,
     });
   });
 
@@ -42,7 +193,7 @@ export function createPaymentsRouter({ db, config, paymentDependencies = {} }) {
   router.get(
     '/',
     asyncHandler(async (_req, res) => {
-      const payments = db
+      const rows = db
         .prepare(`
           SELECT
             p.*,
@@ -55,15 +206,38 @@ export function createPaymentsRouter({ db, config, paymentDependencies = {} }) {
           LIMIT 200
         `)
         .all();
-      return res.json({ payments, mode: config.skipcash.mode });
+      return res.json({
+        payments: rows.map(serializePaymentForClient),
+        mode: config.skipcash.mode,
+        environment: config.skipcash.environment,
+        isConfigured: isConfiguredSkipCash(config.skipcash),
+      });
     }),
   );
 
-  // POST /api/payments/create - Initiate an Extended Audit payment order
+  // POST /api/payments/create - Create a real SkipCash payment and return payUrl
   router.post(
     '/create',
     asyncHandler(async (req, res) => {
-      const parsed = createPaymentSchema.safeParse(req.body);
+      const normalizedBody = normalizePaymentInput(req.body);
+
+      // Safe diagnostic log: field-presence booleans ONLY (never log PII or secrets)
+      console.log(
+        JSON.stringify({
+          scope: 'payments',
+          event: 'create_request_received',
+          timestamp: new Date().toISOString(),
+          receivedKeys: req.body && typeof req.body === 'object' ? Object.keys(req.body) : [],
+          hasFirstName: Boolean(normalizedBody.firstName),
+          hasLastName: Boolean(normalizedBody.lastName),
+          hasCustomerName: Boolean(normalizedBody.customerName),
+          hasEmail: Boolean(normalizedBody.email),
+          hasPhone: Boolean(normalizedBody.phone),
+          hasAmount: normalizedBody.amount !== undefined && normalizedBody.amount !== null && normalizedBody.amount !== '',
+        }),
+      );
+
+      const parsed = createPaymentSchema.safeParse(normalizedBody);
       if (!parsed.success) {
         return res.status(400).json({
           error: parsed.error.issues[0]?.message || 'Invalid payment request.',
@@ -79,14 +253,17 @@ export function createPaymentsRouter({ db, config, paymentDependencies = {} }) {
         }
       }
 
+      const headerIdempotencyKey = (req.get('Idempotency-Key') || req.get('idempotency-key') || '').trim();
+      const idempotencyKey = parsed.data.idempotencyKey || headerIdempotencyKey || undefined;
+
       try {
         const result = await createExtendedAuditPayment(
           db,
-          parsed.data,
+          { ...parsed.data, idempotencyKey },
           config.skipcash,
           paymentDependencies,
         );
-        return res.status(201).json(result);
+        return res.status(result.duplicate ? 200 : 201).json(result);
       } catch (err) {
         return res.status(err.statusCode || 502).json({
           error: err.message,
@@ -97,95 +274,76 @@ export function createPaymentsRouter({ db, config, paymentDependencies = {} }) {
     }),
   );
 
-  // POST /api/payments/notification - Official SkipCash webhook receiver (verified & idempotent)
+  // Shared verified & idempotent SkipCash webhook handler
+  const handleWebhook = asyncHandler(async (req, res) => {
+    const authHeader = req.get('Authorization') || req.get('authorization') || '';
+    try {
+      const result = processPaymentNotification(db, req.body, authHeader, config.skipcash);
+      return res.status(200).json(result);
+    } catch (err) {
+      return res.status(err.statusCode || 400).json({
+        error: err.message,
+        code: err.code || 'NOTIFICATION_ERROR',
+      });
+    }
+  });
+
+  // POST /api/payments/webhook & /api/payments/notification
+  router.post('/webhook', handleWebhook);
+  router.post('/notification', handleWebhook);
+
+  // POST /api/payments/:id/verify - Backend verification via SkipCash GET /api/v1/payments/{id}
   router.post(
-    '/notification',
+    '/:id/verify',
     asyncHandler(async (req, res) => {
-      const authHeader = req.get('Authorization') || req.get('authorization') || '';
       try {
-        const result = processPaymentNotification(db, req.body, authHeader, config.skipcash);
+        const result = await verifyPaymentWithSkipCash(
+          db,
+          req.params.id,
+          config.skipcash,
+          paymentDependencies,
+        );
         return res.status(200).json(result);
       } catch (err) {
-        return res.status(err.statusCode || 400).json({
+        return res.status(err.statusCode || 502).json({
           error: err.message,
-          code: err.code || 'NOTIFICATION_ERROR',
+          code: err.code || 'VERIFY_ERROR',
         });
       }
     }),
   );
 
-  // POST /api/payments/:id/simulate - Clearly scoped helper for Simulated Payment Mode ONLY
-  // Runs through the exact same idempotent processPaymentNotification handler
-  router.post(
-    '/:id/simulate',
-    asyncHandler(async (req, res) => {
-      const id = Number.parseInt(req.params.id, 10);
-      if (!Number.isInteger(id) || id <= 0) {
-        return res.status(400).json({ error: 'Invalid payment ID.', code: 'INVALID_ID' });
-      }
-
-      const parsed = simulateStatusSchema.safeParse(req.body);
-      if (!parsed.success) {
-        return res.status(400).json({
-          error: 'statusId must be 1 (Pending), 2 (Paid), or 4 (Failed).',
-          code: 'VALIDATION_ERROR',
-        });
-      }
-
-      const payment = db.prepare('SELECT * FROM payments WHERE id = ?').get(id);
-      if (!payment) {
-        return res.status(404).json({ error: 'Payment order not found.', code: 'NOT_FOUND' });
-      }
-      if (payment.mode !== 'simulated') {
-        return res.status(403).json({
-          error: 'Manual status simulation is strictly disabled for SkipCash sandbox payments. Use verified webhooks only.',
-          code: 'SIMULATION_NOT_ALLOWED',
-        });
-      }
-
-      const simulatedWebhookPayload = {
-        PaymentId: payment.provider_reference,
-        Amount: payment.amount,
-        StatusId: parsed.data.statusId,
-        TransactionId: payment.transaction_id,
-        Custom1: payment.audit_id ? `audit_id:${payment.audit_id}` : 'extended_audit',
-        VisaId: `SIM-VISA-${payment.id}`,
-      };
-
-      const result = processPaymentNotification(
-        db,
-        simulatedWebhookPayload,
-        '',
-        config.skipcash,
-        { isSimulatedTrigger: true },
-      );
-
-      return res.status(200).json({
-        ...result,
-        simulatedWebhookPayload,
-      });
-    }),
-  );
-
-  // GET /api/payments/:id - Fetch a payment order and its webhook event log
+  // GET /api/payments/ref/:reference - Fetch a payment by internal ID, transaction_id, or SkipCash PaymentId
   router.get(
-    '/:id',
+    '/ref/:reference',
     asyncHandler(async (req, res) => {
-      const id = Number.parseInt(req.params.id, 10);
-      if (!Number.isInteger(id) || id <= 0) {
-        return res.status(400).json({ error: 'Invalid payment ID.', code: 'INVALID_ID' });
-      }
-
-      const payment = db.prepare('SELECT * FROM payments WHERE id = ?').get(id);
+      const payment = findPaymentByIdentifier(db, req.params.reference);
       if (!payment) {
         return res.status(404).json({ error: 'Payment order not found.', code: 'NOT_FOUND' });
       }
 
       const events = db
         .prepare('SELECT * FROM payment_events WHERE payment_id = ? ORDER BY id DESC')
-        .all(id);
+        .all(payment.id);
 
-      return res.json({ payment, events });
+      return res.json({ payment: serializePaymentForClient(payment), events });
+    }),
+  );
+
+  // GET /api/payments/:id - Fetch a payment order and its webhook/verification event log
+  router.get(
+    '/:id',
+    asyncHandler(async (req, res) => {
+      const payment = findPaymentByIdentifier(db, req.params.id);
+      if (!payment) {
+        return res.status(404).json({ error: 'Payment order not found.', code: 'NOT_FOUND' });
+      }
+
+      const events = db
+        .prepare('SELECT * FROM payment_events WHERE payment_id = ? ORDER BY id DESC')
+        .all(payment.id);
+
+      return res.json({ payment: serializePaymentForClient(payment), events });
     }),
   );
 

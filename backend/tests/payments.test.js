@@ -1,9 +1,20 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { createDatabase } from '../src/db/database.js';
 import { createApp } from '../src/app.js';
-import { generateWebhookSignature } from '../src/services/skipcashService.js';
+import {
+  buildSignaturePayload,
+  CREATE_PAYMENT_SIGNATURE_ORDER,
+  createExtendedAuditPayment,
+  generateCreatePaymentSignature,
+  generateWebhookSignature,
+  mapSkipCashStatusId,
+} from '../src/services/skipcashService.js';
 
 function startTestServer(app) {
   return new Promise((resolve) => {
@@ -15,11 +26,31 @@ function startTestServer(app) {
   });
 }
 
-describe('SkipCash Idempotent Notifications & WhatsApp Consent Guard', () => {
+function validCustomer(firstName, email, extra = {}) {
+  return {
+    firstName,
+    lastName: 'Customer',
+    email,
+    phone: '+97455501234',
+    ...extra,
+  };
+}
+
+describe('Official SkipCash Payment Gateway', () => {
+  const keyId = '4b3d3a6e-210e-4e50-9bb1-23c52af18601';
+  const secretKey = 'test-secret-key';
+  const clientId = 'test-client-id';
   const webhookKey = 'test-webhook-secret-key-for-ci';
+
   let db;
   let server;
   let baseUrl;
+  let payCounter = 0;
+  let lastCreateHeaders = null;
+  let lastCreateBody = null;
+  let nextCreateResponse = null;
+  let lastVerifyRequest = null;
+  let nextVerifyResponse = null;
 
   before(async () => {
     db = createDatabase(':memory:');
@@ -27,54 +58,76 @@ describe('SkipCash Idempotent Notifications & WhatsApp Consent Guard', () => {
       port: 0,
       frontendOrigin: '*',
       audit: { timeoutMs: 5000, maxBytes: 1024 * 1024, maxRedirects: 5, userAgent: 'TestAgent/1.0' },
-      whatsapp: {
-        mode: 'live',
-        apiVersion: 'v22.0',
-        phoneNumberId: '123456789012345',
-        accessToken: 'fake-test-token-do-not-use',
-        approvedTestRecipient: '97455501234',
-        hasCredentials: true,
-      },
       skipcash: {
         mode: 'sandbox',
+        environment: 'sandbox',
         baseUrl: 'https://skipcashtest.azurewebsites.net',
-        keyId: 'test-key-id',
-        keySecret: 'test-key-secret',
+        sandboxUrl: 'https://skipcashtest.azurewebsites.net',
+        productionUrl: 'https://api.skipcash.app',
+        keyId,
+        keySecret: secretKey,
+        secretKey,
+        clientId,
         webhookKey,
-        returnUrl: 'http://localhost:5173/payments',
+        webhookUrl: 'https://merchant.example.com/api/payments/webhook',
+        returnUrl: 'http://localhost:5173/payments/status',
         currency: 'QAR',
         extendedAuditPrice: '49.00',
         serviceName: 'Extended Website Audit',
         hasCredentials: true,
+        isConfigured: true,
+        hasClientId: true,
+        hasWebhookKey: true,
       },
     };
 
-    const whatsappDependencies = {
-      fetch: async () =>
-        new Response(
-          JSON.stringify({
-            messaging_product: 'whatsapp',
-            messages: [{ id: 'wamid.TEST_ACCEPTED_001' }],
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        ),
-    };
-
     const paymentDependencies = {
-      fetch: async () =>
-        new Response(
-          JSON.stringify({
-            isSuccess: true,
-            resultObj: {
-              id: 'sc-pay-uuid-001',
-              payUrl: 'https://skipcashtest.azurewebsites.net/pay/sc-pay-uuid-001',
-            },
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        ),
+      fetch: async (url, init = {}) => {
+        if (init.method === 'POST' && url.endsWith('/api/v1/payments')) {
+          payCounter += 1;
+          lastCreateHeaders = init.headers || {};
+          lastCreateBody = JSON.parse(init.body || '{}');
+
+          if (nextCreateResponse) {
+            const custom = nextCreateResponse;
+            nextCreateResponse = null;
+            return new Response(JSON.stringify(custom.body), {
+              status: custom.status,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+
+          const id = `sc-pay-uuid-${String(payCounter).padStart(3, '0')}`;
+          return new Response(
+            JSON.stringify({
+              isSuccess: true,
+              resultObj: {
+                id,
+                payUrl: `https://skipcashtest.azurewebsites.net/pay/${id}`,
+                statusId: 0,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (init.method === 'GET' && url.includes('/api/v1/payments/')) {
+          lastVerifyRequest = { url, headers: init.headers || {} };
+          const payload =
+            typeof nextVerifyResponse === 'function' ? nextVerifyResponse(url) : nextVerifyResponse;
+          return new Response(JSON.stringify(payload), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+
+        return new Response(JSON.stringify({ isSuccess: false, errorMessage: 'Unexpected mock call' }), {
+          status: 500,
+        });
+      },
     };
 
-    const app = createApp({ db, config, whatsappDependencies, paymentDependencies });
+    const app = createApp({ db, config, paymentDependencies });
     ({ server, baseUrl } = await startTestServer(app));
   });
 
@@ -83,22 +136,114 @@ describe('SkipCash Idempotent Notifications & WhatsApp Consent Guard', () => {
     db.close();
   });
 
-  it('rejects invalid webhook signatures and handles repeated Paid notifications idempotently', async () => {
-    // 1. Initiate payment order (mocked SkipCash sandbox API)
+  it('reports payment readiness without exposing provider credentials', async () => {
+    const response = await fetch(`${baseUrl}/api/payments/config`);
+    const data = await response.json();
+    const serialized = JSON.stringify(data);
+
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(data.isConfigured, true);
+    assert.deepEqual(data.configurationErrors, []);
+    assert.equal(serialized.includes(keyId), false);
+    assert.equal(serialized.includes(secretKey), false);
+    assert.equal(serialized.includes(clientId), false);
+    assert.equal(serialized.includes(webhookKey), false);
+
+    const healthResponse = await fetch(`${baseUrl}/api/health`);
+    const health = await healthResponse.json();
+    assert.equal(health.skipcashConfigured, true);
+    assert.deepEqual(health.skipcashConfigurationErrors, []);
+    assert.equal(healthResponse.headers.get('cache-control'), 'no-store');
+    assert.equal(JSON.stringify(health).includes(secretKey), false);
+    assert.equal(JSON.stringify(health).includes(webhookKey), false);
+  });
+
+  it('Scenario 1: Payment creation with official PascalCase fields, UUID Uid, exact HMAC-SHA256 order, and payUrl', async () => {
     const createRes = await fetch(`${baseUrl}/api/payments/create`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        customerName: 'Alex Test',
-        customerEmail: 'alex.test@example.com',
-        customerPhone: '0097455501234',
+        ...validCustomer('John', 'john.doe@example.com'),
+        lastName: 'Doe',
+        street: 'Al Sadd Street',
+        city: 'Doha',
+        state: 'QA',
+        country: 'qa',
+        postalCode: '00000',
+        subject: 'Extended Audit Invoice',
+        description: 'Full extended audit package',
+        custom2: 'source_web',
+        custom10: 'tier_pro',
       }),
     });
     assert.equal(createRes.status, 201);
+    const data = await createRes.json();
+
+    assert.equal(data.status, 'pending');
+    assert.equal(data.environment, 'sandbox');
+    assert.equal(data.amount, '49.00');
+    assert.equal(data.currency, 'QAR');
+    assert.ok(data.payUrl.startsWith('https://skipcashtest.azurewebsites.net/pay/'));
+    assert.equal(data.paymentId, data.payment.provider_reference);
+    assert.equal(data.transactionId, data.payment.transaction_id);
+
+    // Ensure secrets are NEVER returned to frontend
+    const rawJson = JSON.stringify(data);
+    assert.equal(rawJson.includes(secretKey), false);
+    assert.equal(rawJson.includes(webhookKey), false);
+    assert.equal(rawJson.includes(clientId), false);
+    assert.equal(rawJson.includes(keyId), false);
+
+    // Verify exact documented body fields and HMAC-SHA256 Authorization signature
+    assert.match(lastCreateBody.Uid, /^[0-9a-f-]{36}$/i);
+    assert.match(lastCreateBody.KeyId, /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i);
+    assert.equal(lastCreateBody.KeyId, keyId);
+    assert.equal('ClientId' in lastCreateBody, false);
+    assert.equal(JSON.stringify(lastCreateBody).includes(secretKey), false);
+    assert.equal(lastCreateBody.Amount, '49.00');
+    assert.equal(lastCreateBody.FirstName, 'John');
+    assert.equal(lastCreateBody.LastName, 'Doe');
+    assert.equal(lastCreateBody.Phone, '+97455501234');
+    assert.equal(lastCreateBody.Email, 'john.doe@example.com');
+    assert.equal(lastCreateBody.Street, 'Al Sadd Street');
+    assert.equal(lastCreateBody.City, 'Doha');
+    assert.equal(lastCreateBody.State, 'QA');
+    assert.equal(lastCreateBody.Country, 'QA');
+    assert.equal(lastCreateBody.PostalCode, '00000');
+    assert.equal(lastCreateBody.Subject, 'Extended Audit Invoice');
+    assert.equal(lastCreateBody.Description, 'Full extended audit package');
+    assert.equal(lastCreateBody.Custom2, 'source_web');
+    assert.equal(lastCreateBody.Custom10, 'tier_pro');
+    assert.equal(lastCreateBody.ReturnUrl, 'http://localhost:5173/payments/status');
+    assert.equal(lastCreateBody.WebhookUrl, 'https://merchant.example.com/api/payments/webhook');
+    assert.equal('Custom3' in lastCreateBody, false); // Empty optional fields strictly omitted
+
+    const expectedSig = generateCreatePaymentSignature(lastCreateBody, secretKey);
+    assert.equal(lastCreateHeaders.Authorization, expectedSig);
+
+    // Verify signature field ordering omits empty optional fields
+    const sigStr = buildSignaturePayload(
+      { Uid: 'u1', KeyId: 'k1', Amount: '49.00', Email: 'a@b.com', Street: '', TransactionId: 'T1' },
+      CREATE_PAYMENT_SIGNATURE_ORDER,
+    );
+    assert.equal(sigStr, 'Uid=u1,KeyId=k1,Amount=49.00,Email=a@b.com,TransactionId=T1');
+
+    // Verify billing details persisted in SQLite
+    const saved = db.prepare('SELECT * FROM payments WHERE id = ?').get(data.payment.id);
+    assert.equal(saved.uid, lastCreateBody.Uid);
+    assert.equal(saved.street, 'Al Sadd Street');
+    assert.equal(saved.city, 'Doha');
+    assert.equal(saved.country, 'QA');
+  });
+
+  it('Scenario 2: Successful payment via signed StatusId=2 webhook and verified status persistence', async () => {
+    const createRes = await fetch(`${baseUrl}/api/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(validCustomer('Alex', 'alex.paid@example.com', { lastName: 'Paid' })),
+    });
     const { payment } = await createRes.json();
-    assert.equal(payment.status, 'pending');
-    assert.equal(payment.mode, 'sandbox');
-    assert.equal(payment.provider_reference, 'sc-pay-uuid-001');
 
     const webhookPayload = {
       PaymentId: payment.provider_reference,
@@ -106,84 +251,82 @@ describe('SkipCash Idempotent Notifications & WhatsApp Consent Guard', () => {
       StatusId: 2, // Paid
       TransactionId: payment.transaction_id,
       Custom1: 'extended_audit',
-      VisaId: 'VISA-TEST-999',
+      VisaId: 'VISA-PAID-001',
     };
 
-    // 2. Reject forged/invalid webhook signature
-    const badSigRes = await fetch(`${baseUrl}/api/payments/notification`, {
+    const res = await fetch(`${baseUrl}/api/payments/webhook`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: 'invalid-signature',
+        Authorization: generateWebhookSignature(webhookPayload, webhookKey),
       },
       body: JSON.stringify(webhookPayload),
     });
-    assert.equal(badSigRes.status, 401);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.applied, true);
+    assert.equal(data.payment.status, 'paid');
+    assert.equal(data.payment.last_status_id, 2);
+    assert.equal(data.payment.visa_id, 'VISA-PAID-001');
+    assert.ok(data.payment.verified_at);
+  });
 
-    // 3. First valid webhook transitions Pending -> Paid
-    const validSignature = generateWebhookSignature(webhookPayload, webhookKey);
-    const firstRes = await fetch(`${baseUrl}/api/payments/notification`, {
+  it('Scenario 3: Failed payment (StatusId=4 & 5) and never downgrades previously Paid order', async () => {
+    const failCreate = await fetch(`${baseUrl}/api/payments/create`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: validSignature,
-      },
-      body: JSON.stringify(webhookPayload),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(validCustomer('Fail', 'fail@example.com')),
     });
-    assert.equal(firstRes.status, 200);
-    const firstData = await firstRes.json();
-    assert.equal(firstData.duplicate, false);
-    assert.equal(firstData.applied, true);
-    assert.equal(firstData.payment.status, 'paid');
+    const { payment: failOrder } = await failCreate.json();
 
-    // 4. Repeat the exact same webhook twice — must NOT duplicate events or side effects
-    const secondRes = await fetch(`${baseUrl}/api/payments/notification`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: validSignature,
-      },
-      body: JSON.stringify(webhookPayload),
-    });
-    assert.equal(secondRes.status, 200);
-    const secondData = await secondRes.json();
-    assert.equal(secondData.duplicate, true);
-    assert.equal(secondData.applied, false);
-    assert.equal(secondData.payment.status, 'paid');
-
-    const thirdRes = await fetch(`${baseUrl}/api/payments/notification`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: validSignature,
-      },
-      body: JSON.stringify(webhookPayload),
-    });
-    assert.equal(thirdRes.status, 200);
-    const thirdData = await thirdRes.json();
-    assert.equal(thirdData.duplicate, true);
-    assert.equal(thirdData.event.duplicate_count, 2);
-
-    // Verify only ONE event row exists for that notification
-    const detailRes = await fetch(`${baseUrl}/api/payments/${payment.id}`);
-    const detailData = await detailRes.json();
-    assert.equal(detailData.payment.status, 'paid');
-    assert.equal(detailData.events.length, 1);
-    assert.equal(detailData.events[0].duplicate_count, 2);
-
-    // 5. Ensure a late Failed webhook never downgrades an already-Paid payment
-    const lateFailedPayload = {
-      ...webhookPayload,
+    const failPayload = {
+      PaymentId: failOrder.provider_reference,
+      Amount: failOrder.amount,
       StatusId: 4, // Failed
+      TransactionId: failOrder.transaction_id,
+      Custom1: 'extended_audit',
     };
-    const lateSig = generateWebhookSignature(lateFailedPayload, webhookKey);
-    const lateRes = await fetch(`${baseUrl}/api/payments/notification`, {
+    const failRes = await fetch(`${baseUrl}/api/payments/webhook`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: lateSig,
+        Authorization: generateWebhookSignature(failPayload, webhookKey),
       },
-      body: JSON.stringify(lateFailedPayload),
+      body: JSON.stringify(failPayload),
+    });
+    assert.equal(failRes.status, 200);
+    assert.equal((await failRes.json()).payment.status, 'failed');
+
+    // StatusId=5 (Rejected) maps to failed
+    assert.equal(mapSkipCashStatusId(5), 'failed');
+
+    // Ensure a late Failed webhook never downgrades an already-Paid order
+    const paidCreate = await fetch(`${baseUrl}/api/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(validCustomer('NoDowngrade', 'nodowngrade@example.com')),
+    });
+    const { payment: paidOrder } = await paidCreate.json();
+    const p2 = {
+      PaymentId: paidOrder.provider_reference,
+      Amount: paidOrder.amount,
+      StatusId: 2,
+      TransactionId: paidOrder.transaction_id,
+    };
+    await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: generateWebhookSignature(p2, webhookKey) },
+      body: JSON.stringify(p2),
+    });
+
+    const lateFail = { ...p2, StatusId: 4 };
+    const lateRes = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: generateWebhookSignature(lateFail, webhookKey),
+      },
+      body: JSON.stringify(lateFail),
     });
     assert.equal(lateRes.status, 200);
     const lateData = await lateRes.json();
@@ -191,125 +334,621 @@ describe('SkipCash Idempotent Notifications & WhatsApp Consent Guard', () => {
     assert.equal(lateData.payment.status, 'paid');
   });
 
-  it('requires explicit WhatsApp consent and records API acceptance separately from delivery', async () => {
-    // Reject without consent
-    const noConsentRes = await fetch(`${baseUrl}/api/whatsapp/send`, {
+  it('Scenario 4: Canceled payment (StatusId=3 -> cancelled)', async () => {
+    const createRes = await fetch(`${baseUrl}/api/payments/create`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: 'Test Lead',
-        testPhone: '97455501234',
-        whatsappConsent: false,
-      }),
+      body: JSON.stringify(validCustomer('Cancel', 'cancel@example.com')),
     });
-    assert.equal(noConsentRes.status, 400);
-    const noConsentData = await noConsentRes.json();
-    assert.equal(noConsentData.code, 'CONSENT_REQUIRED');
+    const { payment } = await createRes.json();
 
-    // Accept with explicit consent & approved test number (mocked Graph API call)
-    const okRes = await fetch(`${baseUrl}/api/whatsapp/send`, {
+    const cancelPayload = {
+      PaymentId: payment.provider_reference,
+      Amount: payment.amount,
+      StatusId: 3, // Canceled
+      TransactionId: payment.transaction_id,
+    };
+    const res = await fetch(`${baseUrl}/api/payments/webhook`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: 'Test Lead',
-        testPhone: '97455501234',
-        whatsappConsent: true,
-      }),
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: generateWebhookSignature(cancelPayload, webhookKey),
+      },
+      body: JSON.stringify(cancelPayload),
     });
-    assert.equal(okRes.status, 201);
-    const okData = await okRes.json();
-    assert.equal(okData.attempt.status, 'accepted');
-    assert.equal(okData.attempt.delivery_status, 'accepted_by_api_pending_delivery');
-    assert.equal(okData.attempt.provider_message_id, 'wamid.TEST_ACCEPTED_001');
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.payment.status, 'cancelled');
+    assert.equal(data.statusLabel, 'Canceled');
   });
 
-  it('sends WhatsApp messages through Twilio Sandbox API when provider is twilio', async () => {
-    const twilioDb = createDatabase(':memory:');
-    let capturedUrl = '';
-    let capturedAuth = '';
-    let capturedContentType = '';
-    let capturedBody = '';
+  it('Scenario 5: Pending payment including StatusId=0, 1, and 12 (Customer started payment process)', async () => {
+    const createRes = await fetch(`${baseUrl}/api/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(validCustomer('Pending', 'pending@example.com')),
+    });
+    const { payment } = await createRes.json();
+    assert.equal(payment.status, 'pending');
 
-    const twilioConfig = {
-      port: 0,
-      frontendOrigin: '*',
-      audit: { timeoutMs: 5000, maxBytes: 1024 * 1024, maxRedirects: 5, userAgent: 'TestAgent/1.0' },
-      whatsapp: {
-        mode: 'live',
-        provider: 'twilio',
-        apiVersion: 'v22.0',
-        twilioAccountSid: 'AC00000000000000000000000000000000',
-        twilioAuthToken: 'fake-twilio-token',
-        twilioWhatsAppFrom: 'whatsapp:+14155238886',
-        approvedTestRecipient: '97455501234',
-        hasCredentials: true,
+    // StatusId = 12 (Customer started payment process)
+    const startedPayload = {
+      PaymentId: payment.provider_reference,
+      Amount: payment.amount,
+      StatusId: 12,
+      TransactionId: payment.transaction_id,
+    };
+    const s12Res = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: generateWebhookSignature(startedPayload, webhookKey),
       },
-      skipcash: {
-        mode: 'simulated',
-        baseUrl: 'https://skipcashtest.azurewebsites.net',
+      body: JSON.stringify(startedPayload),
+    });
+    assert.equal(s12Res.status, 200);
+    const s12Data = await s12Res.json();
+    assert.equal(s12Data.payment.status, 'pending');
+    assert.equal(s12Data.payment.last_status_id, 12);
+    assert.equal(s12Data.statusLabel, 'Customer started payment process');
+
+    // StatusId = 1 (Pending)
+    const p1 = { ...startedPayload, StatusId: 1 };
+    const s1Res = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: generateWebhookSignature(p1, webhookKey) },
+      body: JSON.stringify(p1),
+    });
+    assert.equal(s1Res.status, 200);
+    assert.equal((await s1Res.json()).payment.status, 'pending');
+  });
+
+  it('Scenario 6: Invalid Authorization signature rejected by SkipCash API is handled securely', async () => {
+    nextCreateResponse = {
+      status: 401,
+      body: { isSuccess: false, errorMessage: 'Invalid signature' },
+    };
+
+    const res = await fetch(`${baseUrl}/api/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(validCustomer('BadSig', 'badsig@example.com')),
+    });
+    assert.equal(res.status, 502);
+    const data = await res.json();
+    assert.equal(data.code, 'SKIPCASH_AUTH_ERROR');
+    assert.equal(data.payment.status, 'failed');
+    assert.equal(JSON.stringify(data).includes(secretKey), false);
+  });
+
+  it('Scenario 7: Invalid webhook signatures rejected (missing, forged, tampered payload, unknown payment)', async () => {
+    const createRes = await fetch(`${baseUrl}/api/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(validCustomer('WebhookGuard', 'guard@example.com')),
+    });
+    const { payment } = await createRes.json();
+
+    const basePayload = {
+      PaymentId: payment.provider_reference,
+      Amount: payment.amount,
+      StatusId: 2,
+      TransactionId: payment.transaction_id,
+    };
+
+    // Missing Authorization header
+    const noSig = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(basePayload),
+    });
+    assert.equal(noSig.status, 401);
+
+    // Forged signature
+    const badSig = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'forged-signature' },
+      body: JSON.stringify(basePayload),
+    });
+    assert.equal(badSig.status, 401);
+
+    // Valid signature computed for StatusId=1, replayed with tampered StatusId=2
+    const sigForPending = generateWebhookSignature({ ...basePayload, StatusId: 1 }, webhookKey);
+    const tamperedStatus = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: sigForPending },
+      body: JSON.stringify(basePayload),
+    });
+    assert.equal(tamperedStatus.status, 401);
+
+    // Unknown payment returns 404
+    const unknown = { PaymentId: 'missing-id', Amount: '49.00', StatusId: 2, TransactionId: 'AUDIT-MISSING' };
+    const unknownRes = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: generateWebhookSignature(unknown, webhookKey),
+      },
+      body: JSON.stringify(unknown),
+    });
+    assert.equal(unknownRes.status, 404);
+  });
+
+  it('Scenario 8: Duplicate webhook events are handled idempotently', async () => {
+    const createRes = await fetch(`${baseUrl}/api/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(validCustomer('DupHook', 'duphook@example.com')),
+    });
+    const { payment } = await createRes.json();
+
+    const payload = {
+      PaymentId: payment.provider_reference,
+      Amount: payment.amount,
+      StatusId: 2,
+      TransactionId: payment.transaction_id,
+    };
+    const sig = generateWebhookSignature(payload, webhookKey);
+
+    const w1 = await (
+      await fetch(`${baseUrl}/api/payments/webhook`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: sig },
+        body: JSON.stringify(payload),
+      })
+    ).json();
+    assert.equal(w1.duplicate, false);
+    assert.equal(w1.applied, true);
+
+    const w2 = await (
+      await fetch(`${baseUrl}/api/payments/webhook`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: sig },
+        body: JSON.stringify(payload),
+      })
+    ).json();
+    assert.equal(w2.duplicate, true);
+    assert.equal(w2.applied, false);
+
+    const w3 = await (
+      await fetch(`${baseUrl}/api/payments/webhook`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: sig },
+        body: JSON.stringify(payload),
+      })
+    ).json();
+    assert.equal(w3.duplicate, true);
+    assert.equal(w3.event.duplicate_count, 2);
+
+    const detail = await (await fetch(`${baseUrl}/api/payments/${payment.id}`)).json();
+    assert.equal(detail.events.length, 1);
+  });
+
+  it('Scenario 9: Multiple payment attempts create unique TransactionIds while Idempotency-Key prevents accidental duplicates', async () => {
+    const attempt1 = await (
+      await fetch(`${baseUrl}/api/payments/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'idem-multi-1' },
+        body: JSON.stringify(validCustomer('Multi', 'multi@example.com')),
+      })
+    ).json();
+
+    const attempt2 = await (
+      await fetch(`${baseUrl}/api/payments/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'idem-multi-2' },
+        body: JSON.stringify(validCustomer('Multi', 'multi@example.com')),
+      })
+    ).json();
+
+    assert.notEqual(attempt1.transactionId, attempt2.transactionId);
+    assert.notEqual(attempt1.paymentId, attempt2.paymentId);
+
+    // Repeating same Idempotency-Key returns existing order (200) without calling SkipCash again
+    const before = payCounter;
+    const dupRes = await fetch(`${baseUrl}/api/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'idem-multi-1' },
+      body: JSON.stringify(validCustomer('Multi', 'multi@example.com')),
+    });
+    assert.equal(dupRes.status, 200);
+    const dupData = await dupRes.json();
+    assert.equal(dupData.duplicate, true);
+    assert.equal(dupData.payment.id, attempt1.payment.id);
+    assert.equal(payCounter, before);
+
+    // Conflicting reuse of Idempotency-Key fails with 409
+    const audit = db
+      .prepare("INSERT INTO audits (original_url, audit_status) VALUES ('https://example.com', 'success')")
+      .run();
+    const conflictRes = await fetch(`${baseUrl}/api/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'idem-multi-1' },
+      body: JSON.stringify({
+        auditId: Number(audit.lastInsertRowid),
+        firstName: 'Multi',
+        lastName: 'Customer',
+        email: 'multi@example.com',
+        phone: '+97455501234',
+      }),
+    });
+    assert.equal(conflictRes.status, 409);
+  });
+
+  it('Scenario 10: Incorrect payment amounts rejected across create, webhook, and verification', async () => {
+    // Negative amount
+    const negRes = await fetch(`${baseUrl}/api/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(validCustomer('Amt', 'amt@example.com', { amount: '-5.00' })),
+    });
+    assert.equal(negRes.status, 400);
+    assert.equal((await negRes.json()).code, 'INVALID_AMOUNT');
+
+    // Tampered lower price
+    const tamperedRes = await fetch(`${baseUrl}/api/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(validCustomer('Amt', 'amt@example.com', { amount: '1.00' })),
+    });
+    assert.equal(tamperedRes.status, 400);
+    assert.equal((await tamperedRes.json()).code, 'AMOUNT_TAMPERED');
+
+    // Webhook amount mismatch
+    const { payment } = await (
+      await fetch(`${baseUrl}/api/payments/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(validCustomer('Amt', 'amt@example.com')),
+      })
+    ).json();
+    const badWebhook = {
+      PaymentId: payment.provider_reference,
+      Amount: '10.00',
+      StatusId: 2,
+      TransactionId: payment.transaction_id,
+    };
+    const badHookRes = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: generateWebhookSignature(badWebhook, webhookKey),
+      },
+      body: JSON.stringify(badWebhook),
+    });
+    assert.equal(badHookRes.status, 400);
+    assert.equal((await badHookRes.json()).code, 'AMOUNT_MISMATCH');
+
+    // Verification amount mismatch
+    nextVerifyResponse = {
+      isSuccess: true,
+      resultObj: {
+        id: payment.provider_reference,
+        statusId: 2,
+        amount: '12.00',
         currency: 'QAR',
-        extendedAuditPrice: '49.00',
-        serviceName: 'Extended Website Audit',
-        hasCredentials: false,
+        transactionId: payment.transaction_id,
+      },
+    };
+    const badVerifyRes = await fetch(`${baseUrl}/api/payments/${payment.id}/verify`, { method: 'POST' });
+    assert.equal(badVerifyRes.status, 400);
+    assert.equal((await badVerifyRes.json()).code, 'AMOUNT_MISMATCH');
+
+    // Verification currency mismatch
+    nextVerifyResponse = {
+      isSuccess: true,
+      resultObj: {
+        id: payment.provider_reference,
+        statusId: 2,
+        amount: payment.amount,
+        currency: 'USD',
+        transactionId: payment.transaction_id,
+      },
+    };
+    const badCurrRes = await fetch(`${baseUrl}/api/payments/${payment.id}/verify`, { method: 'POST' });
+    assert.equal(badCurrRes.status, 400);
+    assert.equal((await badCurrRes.json()).code, 'CURRENCY_MISMATCH');
+  });
+
+  it('Scenario 11: Backend payment status verification confirms Paid via GET /api/v1/payments/{id}', async () => {
+    const { payment } = await (
+      await fetch(`${baseUrl}/api/payments/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(validCustomer('Verify', 'verify@example.com')),
+      })
+    ).json();
+    assert.equal(payment.status, 'pending');
+
+    nextVerifyResponse = {
+      isSuccess: true,
+      resultObj: {
+        id: payment.provider_reference,
+        statusId: 2,
+        amount: payment.amount,
+        currency: 'QAR',
+        transactionId: payment.transaction_id,
+        visaId: 'VISA-VERIFIED-777',
       },
     };
 
-    const twilioApp = createApp({
-      db: twilioDb,
-      config: twilioConfig,
-      whatsappDependencies: {
-        fetch: async (url, init) => {
-          capturedUrl = url;
-          capturedAuth = init.headers.Authorization;
-          capturedContentType = init.headers['Content-Type'];
-          capturedBody = init.body;
-          return new Response(
-            JSON.stringify({
-              sid: 'SM1234567890abcdef1234567890abcdef',
-              status: 'queued',
-            }),
-            { status: 201, headers: { 'Content-Type': 'application/json' } },
-          );
+    const verifyRes = await fetch(`${baseUrl}/api/payments/${payment.transaction_id}/verify`, {
+      method: 'POST',
+    });
+    assert.equal(verifyRes.status, 200);
+    const verifyData = await verifyRes.json();
+    assert.equal(verifyData.verified, true);
+    assert.equal(verifyData.statusChanged, true);
+    assert.equal(verifyData.payment.status, 'paid');
+    assert.equal(verifyData.payment.visa_id, 'VISA-VERIFIED-777');
+    assert.equal(
+      lastVerifyRequest.url,
+      `https://skipcashtest.azurewebsites.net/api/v1/payments/${payment.provider_reference}`,
+    );
+    assert.equal(lastVerifyRequest.headers.Authorization, clientId);
+  });
+
+  it('accepts john doe across camelCase, snake_case, PascalCase, and customerName while rejecting empty/whitespace names', async () => {
+    const formats = [
+      { firstName: 'john', lastName: 'doe', email: 'john@example.com', phone: '+97455501234' },
+      { first_name: '  john  ', last_name: '  doe  ', customer_email: 'john@example.com', customer_phone: '+97455501234' },
+      { FirstName: 'john', LastName: 'doe', Email: 'john@example.com', Phone: '+97455501234' },
+      { customerName: 'john doe', email: 'john@example.com', phone: '+97455501234' },
+      { customer_name: 'john doe', email: 'john@example.com', phone: '+97455501234' },
+    ];
+
+    for (const payload of formats) {
+      const res = await fetch(`${baseUrl}/api/payments/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      assert.equal(res.status, 201);
+      const data = await res.json();
+      assert.equal(lastCreateBody.FirstName, 'john');
+      assert.equal(lastCreateBody.LastName, 'doe');
+      assert.equal(lastCreateHeaders.Authorization, generateCreatePaymentSignature(lastCreateBody, secretKey));
+      assert.equal(data.payment.customer_name, 'john doe');
+      assert.ok(data.payUrl);
+    }
+
+    const invalidCases = [
+      { firstName: '   ', lastName: '   ', email: 'john@example.com', phone: '+97455501234' },
+      { firstName: '', lastName: 'doe', email: 'john@example.com', phone: '+97455501234' },
+      { email: 'john@example.com', phone: '+97455501234' },
+    ];
+
+    for (const payload of invalidCases) {
+      const res = await fetch(`${baseUrl}/api/payments/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      assert.equal(res.status, 400);
+      const data = await res.json();
+      assert.equal(data.code, 'VALIDATION_ERROR');
+      assert.equal(data.error, 'First name is required.');
+    }
+
+    const badEmail = await fetch(`${baseUrl}/api/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ firstName: 'john', lastName: 'doe', email: 'not-an-email', phone: '+97455501234' }),
+    });
+    assert.equal(badEmail.status, 400);
+  });
+
+  it('requires SkipCash-required billing fields and enforces documented field limits before contacting the gateway', async () => {
+    const before = payCounter;
+    const invalidInputs = [
+      { firstName: 'MissingPhone', lastName: 'Customer', email: 'missing-phone@example.com' },
+      { firstName: 'MissingLast', email: 'missing-last@example.com', phone: '+97455501234' },
+      { ...validCustomer('LongPhone', 'long-phone@example.com'), phone: '+974123456789012' },
+      { ...validCustomer('LongStreet', 'long-street@example.com'), street: 'S'.repeat(61) },
+      { ...validCustomer('LongAddress', 'long-address@example.com'), street: 'S'.repeat(30), city: 'C'.repeat(21) },
+    ];
+
+    for (const input of invalidInputs) {
+      const response = await fetch(`${baseUrl}/api/payments/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      });
+      assert.equal(response.status, 400);
+      assert.equal((await response.json()).code, 'VALIDATION_ERROR');
+    }
+
+    assert.equal(payCounter, before);
+  });
+
+  it('refuses mock payment fallback when SkipCash credentials are missing (503 SKIPCASH_NOT_CONFIGURED)', async () => {
+    const unconfDb = createDatabase(':memory:');
+    const unconfApp = createApp({
+      db: unconfDb,
+      config: {
+        port: 0,
+        frontendOrigin: '*',
+        audit: { timeoutMs: 5000, maxBytes: 1024 * 1024, maxRedirects: 5, userAgent: 'TestAgent/1.0' },
+        skipcash: {
+          mode: 'sandbox',
+          environment: 'sandbox',
+          baseUrl: 'https://skipcashtest.azurewebsites.net',
+          sandboxUrl: 'https://skipcashtest.azurewebsites.net',
+          productionUrl: 'https://api.skipcash.app',
+          keyId: '',
+          secretKey: '',
+          keySecret: '',
+          clientId: '',
+          webhookKey: '',
+          currency: 'QAR',
+          extendedAuditPrice: '49.00',
+          serviceName: 'Extended Website Audit',
+          hasCredentials: false,
+          isConfigured: false,
         },
       },
     });
 
-    const { server: twServer, baseUrl: twUrl } = await startTestServer(twilioApp);
+    const { server: uServer, baseUrl: uUrl } = await startTestServer(unconfApp);
     try {
-      const res = await fetch(`${twUrl}/api/whatsapp/send`, {
+      const configRes = await fetch(`${uUrl}/api/payments/config`);
+      const configData = await configRes.json();
+      assert.equal(configData.isConfigured, false);
+      assert.ok(configData.configurationErrors.includes('SKIPCASH_KEY_ID is required.'));
+      assert.ok(configData.configurationErrors.includes('SKIPCASH_CLIENT_ID is required for payment verification.'));
+
+      const res = await fetch(`${uUrl}/api/payments/create`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: 'Twilio Tester',
-          testPhone: '+974 5550 1234',
-          whatsappConsent: true,
-          messageBody: 'Hello from Twilio test',
-        }),
+        body: JSON.stringify(validCustomer('NoCreds', 'nocreds@example.com')),
       });
-      assert.equal(res.status, 201);
+      assert.equal(res.status, 503);
       const data = await res.json();
-
-      assert.equal(
-        capturedUrl,
-        'https://api.twilio.com/2010-04-01/Accounts/AC00000000000000000000000000000000/Messages.json',
-      );
-      assert.equal(capturedContentType, 'application/x-www-form-urlencoded');
-      assert.ok(capturedAuth.startsWith('Basic '));
-
-      const params = new URLSearchParams(capturedBody);
-      assert.equal(params.get('From'), 'whatsapp:+14155238886');
-      assert.equal(params.get('To'), 'whatsapp:+97455501234');
-      assert.equal(params.get('Body'), 'Hello from Twilio test');
-
-      assert.equal(data.provider, 'twilio');
-      assert.equal(data.attempt.status, 'accepted');
-      assert.equal(data.attempt.delivery_status, 'accepted_by_twilio_pending_delivery');
-      assert.equal(data.attempt.provider_message_id, 'SM1234567890abcdef1234567890abcdef');
-      // Ensure secrets are never leaked in the stored request preview
-      assert.equal(data.attempt.request_payload_preview.includes('fake-twilio-token'), false);
+      assert.equal(data.code, 'SKIPCASH_NOT_CONFIGURED');
+      assert.equal(unconfDb.prepare('SELECT COUNT(*) AS c FROM payments').get().c, 0);
     } finally {
-      twServer.close();
-      twilioDb.close();
+      uServer.close();
+      unconfDb.close();
     }
   });
+
+  it('rejects invalid credentials or webhook configuration before contacting SkipCash', async () => {
+    const invalidConfigs = [
+      {
+        code: 'SKIPCASH_KEY_ID_INVALID',
+        config: {
+          keyId: 'not-a-guid',
+          secretKey,
+          clientId,
+          webhookKey,
+          baseUrl: 'https://skipcashtest.azurewebsites.net',
+          webhookUrl: 'https://merchant.example.com/api/payments/webhook',
+        },
+      },
+      {
+        code: 'SKIPCASH_CLIENT_ID_MISSING',
+        config: {
+          keyId,
+          secretKey,
+          webhookKey,
+          baseUrl: 'https://skipcashtest.azurewebsites.net',
+          webhookUrl: 'https://merchant.example.com/api/payments/webhook',
+        },
+      },
+      {
+        code: 'SKIPCASH_WEBHOOK_KEY_MISSING',
+        config: {
+          keyId,
+          secretKey,
+          clientId,
+          baseUrl: 'https://skipcashtest.azurewebsites.net',
+          webhookUrl: 'https://merchant.example.com/api/payments/webhook',
+        },
+      },
+      {
+        code: 'SKIPCASH_WEBHOOK_URL_INVALID',
+        config: {
+          keyId,
+          secretKey,
+          clientId,
+          webhookKey,
+          baseUrl: 'https://skipcashtest.azurewebsites.net',
+          webhookUrl: 'https://merchant.example.com/api/webhooks/skipcash',
+        },
+      },
+    ];
+    let fetchCalls = 0;
+
+    for (const { code, config } of invalidConfigs) {
+      await assert.rejects(
+        createExtendedAuditPayment(
+          db,
+          validCustomer('Test', 'test@example.com'),
+          config,
+          { fetch: async () => { fetchCalls += 1; } },
+        ),
+        (error) => error.code === code && error.statusCode === 503,
+      );
+    }
+
+    assert.equal(fetchCalls, 0);
+  });
+
+  it('migrates legacy SQLite payments table cleanly with billing columns and preserves rows', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-db-migrate-'));
+    const dbPath = path.join(tmpDir, 'legacy.db');
+    let migrated = null;
+    try {
+      const legacyDb = new DatabaseSync(dbPath);
+      legacyDb.exec(`
+        CREATE TABLE leads (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          audit_id INTEGER,
+          name TEXT NOT NULL,
+          test_phone TEXT,
+          whatsapp_consent INTEGER,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO leads (name, test_phone, whatsapp_consent) VALUES ('Legacy Lead', '97455501234', 1);
+        CREATE TABLE message_attempts (
+          id INTEGER PRIMARY KEY,
+          lead_id INTEGER NOT NULL REFERENCES leads(id)
+        );
+        CREATE TABLE payments (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          audit_id INTEGER,
+          transaction_id TEXT NOT NULL UNIQUE,
+          service_name TEXT NOT NULL,
+          amount TEXT NOT NULL,
+          currency TEXT NOT NULL,
+          customer_name TEXT,
+          customer_email TEXT,
+          customer_phone TEXT,
+          provider_reference TEXT UNIQUE,
+          checkout_url TEXT,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'failed')),
+          mode TEXT NOT NULL CHECK (mode IN ('sandbox', 'simulated')),
+          last_status_id INTEGER,
+          error_message TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO payments (
+          transaction_id, service_name, amount, currency, provider_reference, status, mode
+        ) VALUES ('AUDIT-LEGACY-1', 'Extended Website Audit', '49.00', 'QAR', 'SIM-LEGACY-1', 'paid', 'simulated');
+      `);
+      legacyDb.close();
+
+      migrated = createDatabase(dbPath);
+      const preserved = migrated.prepare("SELECT * FROM payments WHERE transaction_id = 'AUDIT-LEGACY-1'").get();
+      assert.equal(preserved.status, 'paid');
+      assert.equal(preserved.amount, '49.00');
+
+      const remainingMessageTable = migrated
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'message_attempts'")
+        .all();
+      assert.equal(remainingMessageTable.length, 0);
+
+      const leadCols = migrated.prepare('PRAGMA table_info(leads)').all().map((c) => c.name);
+      assert.equal(leadCols.includes('email'), true);
+      assert.equal(leadCols.includes('test_phone'), false);
+      assert.equal(leadCols.includes('whatsapp_consent'), false);
+      const preservedLead = migrated.prepare("SELECT name, email FROM leads WHERE name = 'Legacy Lead'").get();
+      assert.equal(preservedLead.name, 'Legacy Lead');
+
+      migrated.prepare(`
+        INSERT INTO payments (
+          uid, transaction_id, idempotency_key, service_name, amount, currency,
+          street, city, country, provider_reference, status, mode, environment
+        ) VALUES ('u-1', 'AUDIT-CANCEL-NEW', 'idem-mig-1', 'Extended Website Audit', '49.00', 'QAR', 'Main St', 'Doha', 'QA', 'SC-NEW-1', 'cancelled', 'sandbox', 'sandbox')
+      `).run();
+      const inserted = migrated.prepare("SELECT * FROM payments WHERE transaction_id = 'AUDIT-CANCEL-NEW'").get();
+      assert.equal(inserted.status, 'cancelled');
+      assert.equal(inserted.city, 'Doha');
+    } finally {
+      if (migrated) migrated.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
 });

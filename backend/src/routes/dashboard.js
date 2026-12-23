@@ -4,7 +4,7 @@ import { asyncHandler } from '../middleware/errorHandler.js';
 export function createDashboardRouter({ db, config }) {
   const router = express.Router();
 
-  // GET /api/dashboard - Aggregated counters & recent activity across audits, messages, payments
+  // GET /api/dashboard - Aggregated counters & recent activity across audits and payments
   router.get(
     '/',
     asyncHandler(async (_req, res) => {
@@ -13,21 +13,25 @@ export function createDashboardRouter({ db, config }) {
         .prepare("SELECT COUNT(*) AS count FROM audits WHERE audit_status = 'success'")
         .get().count;
       const totalLeads = db.prepare('SELECT COUNT(*) AS count FROM leads').get().count;
-
-      const totalMessages = db.prepare('SELECT COUNT(*) AS count FROM message_attempts').get().count;
-      const successfulMessages = db
-        .prepare("SELECT COUNT(*) AS count FROM message_attempts WHERE status IN ('accepted', 'mock_sent')")
+      const totalEmails = db.prepare('SELECT COUNT(*) AS count FROM email_history').get().count;
+      const sentEmails = db
+        .prepare("SELECT COUNT(*) AS count FROM email_history WHERE status = 'sent'")
         .get().count;
-      const failedMessages = db
-        .prepare("SELECT COUNT(*) AS count FROM message_attempts WHERE status = 'failed'")
+      const failedEmails = db
+        .prepare("SELECT COUNT(*) AS count FROM email_history WHERE status = 'failed'")
         .get().count;
-
+      const pendingEmails = db
+        .prepare("SELECT COUNT(*) AS count FROM email_history WHERE status = 'pending'")
+        .get().count;
       const totalPayments = db.prepare('SELECT COUNT(*) AS count FROM payments').get().count;
       const pendingPayments = db
         .prepare("SELECT COUNT(*) AS count FROM payments WHERE status = 'pending'")
         .get().count;
       const paidPayments = db
         .prepare("SELECT COUNT(*) AS count FROM payments WHERE status = 'paid'")
+        .get().count;
+      const cancelledPayments = db
+        .prepare("SELECT COUNT(*) AS count FROM payments WHERE status = 'cancelled'")
         .get().count;
       const failedPayments = db
         .prepare("SELECT COUNT(*) AS count FROM payments WHERE status = 'failed'")
@@ -43,16 +47,15 @@ export function createDashboardRouter({ db, config }) {
         .all()
         .map((row) => ({ ...row, type: 'audit' }));
 
-      const recentMessages = db
+      const recentEmails = db
         .prepare(`
-          SELECT m.id, l.name AS title, m.status, m.mode AS detail, m.created_at
-          FROM message_attempts m
-          JOIN leads l ON l.id = m.lead_id
-          ORDER BY datetime(m.created_at) DESC, m.id DESC
+          SELECT id, subject AS title, status, recipient AS detail, created_at
+          FROM email_history
+          ORDER BY datetime(created_at) DESC, id DESC
           LIMIT 8
         `)
         .all()
-        .map((row) => ({ ...row, type: 'whatsapp' }));
+        .map((row) => ({ ...row, type: 'email' }));
 
       const recentPayments = db
         .prepare(`
@@ -64,7 +67,7 @@ export function createDashboardRouter({ db, config }) {
         .all()
         .map((row) => ({ ...row, type: 'payment' }));
 
-      const activity = [...recentAudits, ...recentMessages, ...recentPayments]
+      const activity = [...recentAudits, ...recentEmails, ...recentPayments]
         .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
         .slice(0, 15);
 
@@ -73,17 +76,21 @@ export function createDashboardRouter({ db, config }) {
           totalAudits,
           successfulAudits,
           totalLeads,
-          totalMessages,
-          successfulMessages,
-          failedMessages,
+          totalEmails,
+          sentEmails,
+          failedEmails,
+          pendingEmails,
           totalPayments,
           pendingPayments,
           paidPayments,
+          cancelledPayments,
           failedPayments,
         },
         integrations: {
-          whatsappMode: config.whatsapp.mode,
+          emailConfigured: Boolean(config.email?.isConfigured),
           skipcashMode: config.skipcash.mode,
+          skipcashEnvironment: config.skipcash.environment || config.skipcash.mode,
+          skipcashConfigured: Boolean(config.skipcash.hasCredentials),
           extendedAuditPrice: config.skipcash.extendedAuditPrice,
           currency: config.skipcash.currency,
         },

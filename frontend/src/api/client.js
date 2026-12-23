@@ -1,12 +1,14 @@
-const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
+const configuredApiBase = import.meta.env.VITE_API_BASE_URL || '/api';
+const API_BASE = configuredApiBase.replace(/\/+$/, '') || '/api';
 
 async function request(path, options = {}) {
+  const { headers, ...restOptions } = options;
   const response = await fetch(`${API_BASE}${path}`, {
+    ...restOptions,
     headers: {
       'Content-Type': 'application/json',
-      ...(options.headers || {}),
+      ...(headers || {}),
     },
-    ...options,
   });
 
   const data = await response.json().catch(() => ({}));
@@ -24,7 +26,7 @@ async function request(path, options = {}) {
 
 export const api = {
   getDashboard: () => request('/dashboard'),
-  getHealth: () => request('/health'),
+  getHealth: () => request('/health', { cache: 'no-store' }),
 
   // Audits
   runAudit: (url) =>
@@ -35,35 +37,66 @@ export const api = {
   getAudits: () => request('/audits'),
   getAuditById: (id) => request(`/audits/${id}`),
 
-  // Leads
+  // Leads (Email-based)
+  getLeads: () => request('/leads'),
   createLead: (payload) =>
     request('/leads', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  getLeads: () => request('/leads'),
 
-  // WhatsApp
-  getWhatsAppStatus: () => request('/whatsapp/status'),
-  sendWhatsApp: (payload) =>
-    request('/whatsapp/send', {
+  // Email Preview, Send & History
+  previewEmail: (payload) =>
+    request('/email/preview', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  getWhatsAppHistory: () => request('/whatsapp/history'),
+  sendEmail: (payload, idempotencyKey) =>
+    request('/email/send', {
+      method: 'POST',
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
+      body: JSON.stringify(idempotencyKey ? { ...payload, idempotencyKey } : payload),
+    }),
+  getEmailHistory: (status = '') =>
+    request(`/email/history${status ? `?status=${encodeURIComponent(status)}` : ''}`),
+  getEmailById: (id) => request(`/email/${encodeURIComponent(id)}`),
 
   // Payments (SkipCash)
-  getPaymentConfig: () => request('/payments/config'),
+  getPaymentConfig: () => request('/payments/config', { cache: 'no-store' }),
   getPayments: () => request('/payments'),
-  getPaymentById: (id) => request(`/payments/${id}`),
-  createPayment: (payload) =>
+  getPaymentById: (id) => request(`/payments/${encodeURIComponent(id)}`),
+  getPaymentByReference: (ref) => request(`/payments/ref/${encodeURIComponent(ref)}`),
+  createPayment: (payload, idempotencyKey) =>
     request('/payments/create', {
       method: 'POST',
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
+      body: JSON.stringify(idempotencyKey ? { ...payload, idempotencyKey } : payload),
+    }),
+  verifyPayment: (id) =>
+    request(`/payments/${encodeURIComponent(id)}/verify`, {
+      method: 'POST',
+    }),
+
+  // Notifications (Email SMTP)
+  getNotificationPreferences: () => request('/notifications/preferences'),
+  updateNotificationPreferences: (payload) =>
+    request('/notifications/preferences', {
+      method: 'PUT',
       body: JSON.stringify(payload),
     }),
-  simulatePaymentStatus: (id, statusId) =>
-    request(`/payments/${id}/simulate`, {
+  sendTestEmail: (emailAddress) =>
+    request('/notifications/email/test', {
       method: 'POST',
-      body: JSON.stringify({ statusId }),
+      body: JSON.stringify(emailAddress ? { emailAddress } : {}),
+    }),
+  createAuditEmailDraft: (auditId) =>
+    request('/notifications/email/audit-draft', {
+      method: 'POST',
+      body: JSON.stringify({ auditId }),
+    }),
+  sendAuditEmail: (payload) =>
+    request('/notifications/email/audit-send', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 };
