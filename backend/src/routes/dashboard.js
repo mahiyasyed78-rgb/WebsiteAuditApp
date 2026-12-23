@@ -36,6 +36,9 @@ export function createDashboardRouter({ db, config }) {
       const failedPayments = db
         .prepare("SELECT COUNT(*) AS count FROM payments WHERE status = 'failed'")
         .get().count;
+      const refundedPayments = db
+        .prepare("SELECT COUNT(*) AS count FROM payments WHERE status = 'refunded'")
+        .get().count;
 
       const recentAudits = db
         .prepare(`
@@ -85,6 +88,7 @@ export function createDashboardRouter({ db, config }) {
           paidPayments,
           cancelledPayments,
           failedPayments,
+          refundedPayments,
         },
         integrations: {
           emailConfigured: Boolean(config.email?.isConfigured),

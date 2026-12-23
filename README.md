@@ -209,6 +209,7 @@ Never commit real secrets. All credentials live strictly on the backend:
 | `SKIPCASH_SANDBOX_URL` | SkipCash sandbox base URL | `https://skipcashtest.azurewebsites.net` |
 | `SKIPCASH_PRODUCTION_URL` | SkipCash production base URL | `https://api.skipcash.app` |
 | `SKIPCASH_WEBHOOK_KEY` | SkipCash webhook signing key | Required |
+| `PAYMENTS_ADMIN_TOKEN` | Backend-only Bearer token protecting payment administration and PII | Required for payment administration (32+ characters) |
 | `SKIPCASH_RETURN_URL` | Browser return URL after checkout | `http://localhost:5173/payments/status` |
 | `SKIPCASH_CURRENCY` | Payment currency code | `QAR` |
 | `EXTENDED_AUDIT_PRICE` | Fixed price of Extended Audit | `49.00` |
@@ -227,38 +228,42 @@ Never commit real secrets. All credentials live strictly on the backend:
      - `SKIPCASH_SANDBOX_URL=https://skipcashtest.azurewebsites.net`
      - `SKIPCASH_PRODUCTION_URL=https://api.skipcash.app`
      - `SKIPCASH_WEBHOOK_KEY=<your-rotated-webhook-key>`
+     - `PAYMENTS_ADMIN_TOKEN=<private random token of at least 32 characters>`
      - `SKIPCASH_WEBHOOK_URL=` *(optional public HTTPS URL ending in `/api/payments/webhook` or `/api/payments/notification`)*
    - Copy the Key ID exactly from the private key in the selected environment; it must parse as a GUID. Never invent or replace it with a generated UUID.
    - `backend/.env` is loaded from its absolute path and takes precedence over inherited process values for keys it contains; startup diagnostics report sources and presence only, never values. Restart the backend after editing the file.
    - The backend checks all four credentials at startup and reports missing or invalid settings without printing values. Payment creation is blocked until the Key ID, secret key, Client ID, webhook key, API URL, and any configured webhook URL are valid. Mock/simulated payments are **disabled**.
+   - `PAYMENTS_ADMIN_TOKEN` is a separate backend-only secret for the payment administration list, detail, and manual verification APIs. The payment page prompts for it; it is held in memory only and is never embedded in the frontend bundle. Without it, payment administration is unavailable, but customer checkout and the reduced-PII status view remain available. Use HTTPS when exposing the app outside localhost.
 2. **Official Endpoints Implemented** (per `https://dev.skipcash.app/doc/`):
    - **Create Payment**: `POST {baseUrl}/api/v1/payments` (backend route `POST /api/payments/create`)
      - `KeyId`: `SKIPCASH_KEY_ID` is sent in the request body. `SKIPCASH_CLIENT_ID` is not part of this request.
      - `Authorization`: Base64 HMAC-SHA256 using `SKIPCASH_SECRET_KEY` over non-empty `Key=Value` pairs joined by `,` in this exact order:
-       `Uid, KeyId, Amount, FirstName, LastName, Phone, Email, Street, City, State, Country, PostalCode, TransactionId, Custom1`
+       `Uid, KeyId, Amount, FirstName, LastName, Phone, Email, TransactionId, Custom1`
      - Backend validates all required shopper fields (`FirstName`, `LastName`, `Phone`, and `Email`) and enforces SkipCash's documented per-field size limits before making the provider request.
      - Supports optional non-signature fields (`ExpiryDate`, `Subject`, `Description`, `Custom2`–`Custom10`, `ReturnUrl`, `WebhookUrl`) included only when non-empty.
-     - Frontend collects billing details and redirects automatically to `resultObj.payUrl`.
-   - **Verify Payment**: `GET {baseUrl}/api/v1/payments/{id}` (backend route `POST /api/payments/:id/verify`)
+     - Frontend collects first name, last name, email, and phone, then redirects automatically to `resultObj.payUrl`.
+   - **Verify Payment**: `GET {baseUrl}/api/v1/payments/{id}` (admin route `POST /api/payments/:id/verify`; customer status flow uses rate-limited `POST /api/payments/status/:reference/verify`)
      - `Authorization`: `SKIPCASH_CLIENT_ID`
-     - Cross-checks returned `PaymentId`, `TransactionId`, `Amount`, `Currency`, and `StatusId` against SQLite.
+     - Cross-checks returned `PaymentId`, `TransactionId`, `Amount`, `Currency`, and `StatusId` against SQLite when those response fields are provided.
    - **Webhook Receiver**: `POST /api/payments/webhook` (and alias `POST /api/payments/notification`)
      - `Authorization`: Base64 HMAC-SHA256 using `SKIPCASH_WEBHOOK_KEY` over non-empty pairs in this exact order:
        `PaymentId, Amount, StatusId, TransactionId, Custom1, VisaId`
        compared with `crypto.timingSafeEqual`.
-   - **Payment Status Routes**: `/payments/status`, `/payments/status/:id`, `/payments/success`, `/payments/failed`, `/payments/pending`, `/payments/cancelled` (all backed exclusively by trusted server-side verification).
+   - **Payment Status Routes**: `/payments/status`, `/payments/status/:id`, `/payments/success`, `/payments/failed`, `/payments/pending`, `/payments/cancelled` (backed by stored status and server-side verification; public API responses exclude customer contact and billing details).
 3. **Official StatusId Mapping**:
    - `0` New / `1` Pending / `7` Pending refund / `12` Customer started payment process → `pending`
    - `2` Paid → `paid`
    - `3` Canceled → `cancelled`
-   - `4` Failed / `5` Rejected / `6` Refunded / `8` Refund failed → `failed`
+   - `4` Failed / `5` Rejected / `8` Refund failed → `failed`
+   - `6` Refunded → `refunded` (stored as a distinct state)
 4. **Idempotency & Security**:
    - Supports `Idempotency-Key` header (or `idempotencyKey` body field) to prevent duplicate payment creation (`200` on repeat, `409` on conflicting reuse).
    - Each webhook/verification event computes a SHA-256 `event_key` stored in `payment_events` (`UNIQUE`). Replayed webhooks return `200 OK` with `duplicate: true` without repeating state updates.
-   - Previously `paid` orders can never be downgraded by late non-paid webhooks.
+   - Late pending, failed, or cancelled events cannot downgrade a `paid` order; a verified refund transitions it to `refunded`, which is terminal against later stale events.
+   - Payment administration list, detail, and manual verification routes require `Authorization: Bearer <PAYMENTS_ADMIN_TOKEN>`; public customer status routes return an allow-listed, non-PII response.
    - Browser return URL query parameters never mark an order as `paid`.
-5. **Running All 11 Scenarios**:
-   - Run `npm test` to execute automated tests covering payment creation, successful payment, failed payment, canceled payment, pending payment (including `StatusId=12`), invalid authorization signature, invalid webhook signature, duplicate webhook events, multiple payment attempts, incorrect payment amount, payment status verification, missing-credentials refusal (`503`), and legacy DB migration.
+5. **Running the Automated Tests**:
+   - Run `npm test` to execute automated tests covering payment creation, status transitions including refunds, mismatched webhook identifiers, access control and PII filtering, signature validation, idempotency, payment verification, missing-credentials refusal (`503`), and legacy DB migration.
    - For sandbox webhooks from localhost, expose `http://localhost:4000` over HTTPS (e.g., via ngrok) and configure that public URL ending in `/api/payments/webhook` in the SkipCash Merchant Portal and `SKIPCASH_WEBHOOK_URL`. The backend receives notifications at `POST /api/payments/webhook`; localhost itself is not reachable by SkipCash.
 
 ---

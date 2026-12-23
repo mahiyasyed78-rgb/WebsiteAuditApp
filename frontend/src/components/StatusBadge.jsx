@@ -3,6 +3,7 @@ import React from 'react';
 const STATUS_MAP = {
   success: { label: 'Success', cls: 'badge-success' },
   paid: { label: 'Paid', cls: 'badge-success' },
+  refunded: { label: 'Refunded', cls: 'badge-neutral' },
   accepted: { label: 'API Accepted', cls: 'badge-info' },
   mock_sent: { label: 'Mock Sent', cls: 'badge-warning' },
   pending: { label: 'Pending', cls: 'badge-warning' },

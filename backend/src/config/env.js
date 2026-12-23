@@ -71,12 +71,17 @@ export function getConfig() {
   const scWebhookKeyRaw = (process.env.SKIPCASH_WEBHOOK_KEY || '').trim();
   const scWebhookUrlRaw = (process.env.SKIPCASH_WEBHOOK_URL || '').trim();
   const scReturnUrlRaw = (process.env.SKIPCASH_RETURN_URL || 'http://localhost:5173/payments/status').trim();
+  const paymentsAdminTokenRaw = (process.env.PAYMENTS_ADMIN_TOKEN || '').trim();
 
   const scKeyId = isConfiguredValue(scKeyIdRaw) ? scKeyIdRaw : '';
   const scKeySecret = isConfiguredValue(scSecretKeyRaw) ? scSecretKeyRaw : '';
   const scClientId = isConfiguredValue(scClientIdRaw) ? scClientIdRaw : '';
   const scWebhookKey = isConfiguredValue(scWebhookKeyRaw) ? scWebhookKeyRaw : '';
   const scWebhookUrl = isConfiguredValue(scWebhookUrlRaw) ? scWebhookUrlRaw : '';
+  const paymentsAdminToken =
+    isConfiguredValue(paymentsAdminTokenRaw) && Buffer.byteLength(paymentsAdminTokenRaw, 'utf8') >= 32
+      ? paymentsAdminTokenRaw
+      : '';
 
   const scSandboxUrl = (
     process.env.SKIPCASH_SANDBOX_URL ||
@@ -127,6 +132,7 @@ export function getConfig() {
     nodeEnv: process.env.NODE_ENV || 'development',
     frontendOrigin: (process.env.FRONTEND_ORIGIN || 'http://localhost:5173').trim(),
     databasePath,
+    paymentsAdminToken,
     audit: {
       timeoutMs: parsePositiveInt(process.env.AUDIT_TIMEOUT_MS, 10_000),
       maxBytes: parsePositiveInt(process.env.AUDIT_MAX_BYTES, 2 * 1024 * 1024),

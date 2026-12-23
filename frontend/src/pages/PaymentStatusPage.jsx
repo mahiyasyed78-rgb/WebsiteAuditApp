@@ -8,6 +8,7 @@ import {
   ExternalLink,
   Loader2,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
@@ -69,6 +70,12 @@ const STATUS_META = {
     description:
       'This payment could not be completed or was rejected by the gateway. Please review the details below or try again.',
   },
+  refunded: {
+    icon: RotateCcw,
+    className: 'status-hero-cancelled',
+    title: 'Payment Refunded',
+    description: 'SkipCash has confirmed that this payment was refunded.',
+  },
 };
 
 export default function PaymentStatusPage() {
@@ -118,7 +125,7 @@ export default function PaymentStatusPage() {
     setVerifying(true);
     setFeedback(null);
     try {
-      const res = await api.verifyPayment(targetId);
+      const res = await api.verifyPaymentByReference(targetId);
       setPayment(res.payment);
       setEvents(res.events || []);
       setFeedback({
@@ -129,7 +136,9 @@ export default function PaymentStatusPage() {
               ? 'danger'
               : res.payment.status === 'cancelled'
                 ? 'warning'
-                : 'info',
+                : res.payment.status === 'refunded'
+                  ? 'warning'
+                  : 'info',
         text: res.message || 'Payment status verified with SkipCash.',
       });
     } catch (err) {
@@ -163,7 +172,7 @@ export default function PaymentStatusPage() {
 
       if (shouldAutoVerify) {
         autoVerifiedRef.current = loaded.transaction_id;
-        verifyWithBackend(loaded.id, true);
+        verifyWithBackend(loaded.transaction_id, true);
       }
     });
     return () => {
@@ -199,7 +208,7 @@ export default function PaymentStatusPage() {
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                onClick={() => verifyWithBackend(payment.id)}
+                onClick={() => verifyWithBackend(payment.transaction_id)}
                 disabled={verifying}
               >
                 {verifying ? (
@@ -296,13 +305,6 @@ export default function PaymentStatusPage() {
                 <div className="meta-value mono">{payment.provider_reference || '—'}</div>
               </div>
               <div className="meta-item">
-                <div className="meta-label">Customer</div>
-                <div className="meta-value">
-                  {payment.customer_name || '—'}
-                  {payment.customer_email ? ` (${payment.customer_email})` : ''}
-                </div>
-              </div>
-              <div className="meta-item">
                 <div className="meta-label">SkipCash Status</div>
                 <div className="meta-value">
                   {statusIdLabel ? `${statusIdLabel} (StatusId ${payment.last_status_id})` : '—'}
@@ -331,14 +333,6 @@ export default function PaymentStatusPage() {
                   <div className="meta-label">Linked Audit</div>
                   <div className="meta-value">
                     <Link to={`/audits/${payment.audit_id}`}>Audit #{payment.audit_id}</Link>
-                  </div>
-                </div>
-              )}
-              {payment.error_message && (
-                <div className="meta-item">
-                  <div className="meta-label">Error Detail</div>
-                  <div className="meta-value" style={{ color: 'var(--danger)' }}>
-                    {payment.error_message}
                   </div>
                 </div>
               )}

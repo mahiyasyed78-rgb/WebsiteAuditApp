@@ -44,6 +44,7 @@ export default function PaymentsPage() {
     mode: 'sandbox',
     environment: 'sandbox',
     isConfigured: false,
+    adminAccessConfigured: false,
     hasClientId: false,
     hasWebhookKey: false,
     configurationErrors: [],
@@ -51,17 +52,16 @@ export default function PaymentsPage() {
   const [audits, setAudits] = useState([]);
   const [payments, setPayments] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [paymentsLoading, setPaymentsLoading] = useState(false);
+  const [adminToken, setAdminToken] = useState('');
+  const [adminTokenInput, setAdminTokenInput] = useState('');
+  const [adminAccessError, setAdminAccessError] = useState('');
 
   const [auditId, setAuditId] = useState(initialAuditId);
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
-  const [street, setStreet] = useState('');
-  const [city, setCity] = useState('');
-  const [stateRegion, setStateRegion] = useState('');
-  const [country, setCountry] = useState('QA');
-  const [postalCode, setPostalCode] = useState('');
   const [idempotencyKey, setIdempotencyKey] = useState(createIdempotencyKey);
 
   const [submitting, setSubmitting] = useState(false);
@@ -71,22 +71,41 @@ export default function PaymentsPage() {
   const [latestOrder, setLatestOrder] = useState(null);
   const [copiedId, setCopiedId] = useState(null);
 
+  async function loadPayments(token = adminToken) {
+    if (!token) {
+      setPayments([]);
+      return;
+    }
+
+    setPaymentsLoading(true);
+    setAdminAccessError('');
+    try {
+      const response = await api.getPayments(token);
+      setPayments(response.payments || []);
+    } catch (err) {
+      setPayments([]);
+      setAdminAccessError(err.message || 'Could not load payment records.');
+      if (err.status === 401) setAdminToken('');
+    } finally {
+      setPaymentsLoading(false);
+    }
+  }
+
   async function loadAll() {
     setLoading(true);
     try {
-      const [cfgRes, auditsRes, paymentsRes] = await Promise.all([
+      const [cfgRes, auditsRes] = await Promise.all([
         api.getPaymentConfig(),
         api.getAudits(),
-        api.getPayments(),
       ]);
       setConfig(cfgRes);
       setAudits(auditsRes.audits || []);
-      setPayments(paymentsRes.payments || []);
     } catch (err) {
       setFeedback({ variant: 'danger', text: err.message || 'Could not load payment data.' });
     } finally {
       setLoading(false);
     }
+    if (adminToken) await loadPayments(adminToken);
   }
 
   useEffect(() => {
@@ -95,6 +114,36 @@ export default function PaymentsPage() {
 
   function resetIdempotencyKey() {
     setIdempotencyKey(createIdempotencyKey());
+  }
+
+  async function handleAdminUnlock(event) {
+    event.preventDefault();
+    const token = adminTokenInput.trim();
+    if (!token) {
+      setAdminAccessError('Enter the payment administrator token to view stored payment records.');
+      return;
+    }
+
+    setPaymentsLoading(true);
+    setAdminAccessError('');
+    try {
+      const response = await api.getPayments(token);
+      setPayments(response.payments || []);
+      setAdminToken(token);
+      setAdminTokenInput('');
+    } catch (err) {
+      setPayments([]);
+      setAdminAccessError(err.message || 'Payment administrator authorization failed.');
+    } finally {
+      setPaymentsLoading(false);
+    }
+  }
+
+  function lockAdminPayments() {
+    setAdminToken('');
+    setAdminTokenInput('');
+    setPayments([]);
+    setAdminAccessError('');
   }
 
   async function handlePayNow(event) {
@@ -108,11 +157,6 @@ export default function PaymentsPage() {
     const resolvedLastName = (lastName || String(formData.get('lastName') || '')).trim();
     const resolvedEmail = (email || String(formData.get('email') || '')).trim();
     const resolvedPhone = (phone || String(formData.get('phone') || '')).trim();
-    const resolvedStreet = (street || String(formData.get('street') || '')).trim();
-    const resolvedCity = (city || String(formData.get('city') || '')).trim();
-    const resolvedState = (stateRegion || String(formData.get('state') || '')).trim();
-    const resolvedCountry = (country || String(formData.get('country') || '')).trim().toUpperCase();
-    const resolvedPostalCode = (postalCode || String(formData.get('postalCode') || '')).trim();
     const customerName = [resolvedFirstName, resolvedLastName].filter(Boolean).join(' ').trim();
 
     if (!resolvedFirstName) {
@@ -140,11 +184,6 @@ export default function PaymentsPage() {
         customerName: customerName || undefined,
         email: resolvedEmail,
         phone: resolvedPhone || undefined,
-        street: resolvedStreet || undefined,
-        city: resolvedCity || undefined,
-        state: resolvedState || undefined,
-        country: resolvedCountry || undefined,
-        postalCode: resolvedPostalCode || undefined,
       };
 
       const res = await api.createPayment(payload, idempotencyKey);
@@ -179,13 +218,15 @@ export default function PaymentsPage() {
     setBusyPaymentId(paymentId);
     setFeedback(null);
     try {
-      const res = await api.verifyPayment(paymentId);
+      const res = await api.verifyPayment(paymentId, adminToken);
       setFeedback({
         variant:
           res.payment.status === 'paid'
             ? 'success'
             : res.payment.status === 'failed'
               ? 'danger'
+              : res.payment.status === 'refunded'
+                ? 'warning'
               : res.payment.status === 'cancelled'
                 ? 'warning'
                 : 'info',
@@ -222,7 +263,7 @@ export default function PaymentsPage() {
             status={config.isConfigured ? config.environment : 'pending'}
             label={config.isConfigured ? `SkipCash ${envLabel}` : 'Setup Required'}
           />
-          <button type="button" className="btn btn-secondary btn-sm" onClick={loadAll}>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={loadAll} disabled={loading}>
             <RefreshCw size={15} /> Refresh
           </button>
         </div>
@@ -325,7 +366,7 @@ export default function PaymentsPage() {
 
         <form onSubmit={handlePayNow} className="form-stack">
           <div style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: -6 }}>
-            Billing Details
+            Customer Details
           </div>
 
           <div className="form-row">
@@ -412,106 +453,6 @@ export default function PaymentsPage() {
             </div>
           </div>
 
-          <div className="form-row">
-            <div className="form-group">
-              <label htmlFor="pay-street" className="form-label">
-                Street Address
-              </label>
-              <input
-                id="pay-street"
-                name="street"
-                type="text"
-                autoComplete="street-address"
-                className="input"
-                placeholder="Al Sadd Street"
-                value={street}
-                onChange={(e) => {
-                  setStreet(e.target.value);
-                  resetIdempotencyKey();
-                }}
-              />
-            </div>
-
-            <div className="form-group">
-              <label htmlFor="pay-city" className="form-label">
-                City
-              </label>
-              <input
-                id="pay-city"
-                name="city"
-                type="text"
-                autoComplete="address-level2"
-                className="input"
-                placeholder="Doha"
-                value={city}
-                onChange={(e) => {
-                  setCity(e.target.value);
-                  resetIdempotencyKey();
-                }}
-              />
-            </div>
-          </div>
-
-          <div className="form-row">
-            <div className="form-group">
-              <label htmlFor="pay-state" className="form-label">
-                State / Region
-              </label>
-              <input
-                id="pay-state"
-                name="state"
-                type="text"
-                autoComplete="address-level1"
-                className="input"
-                placeholder="QA"
-                value={stateRegion}
-                onChange={(e) => {
-                  setStateRegion(e.target.value);
-                  resetIdempotencyKey();
-                }}
-              />
-            </div>
-
-            <div className="form-group">
-              <label htmlFor="pay-country" className="form-label">
-                Country (2-letter ISO)
-              </label>
-              <input
-                id="pay-country"
-                name="country"
-                type="text"
-                autoComplete="country"
-                className="input"
-                maxLength={2}
-                placeholder="QA"
-                value={country}
-                onChange={(e) => {
-                  setCountry(e.target.value.toUpperCase());
-                  resetIdempotencyKey();
-                }}
-              />
-            </div>
-
-            <div className="form-group">
-              <label htmlFor="pay-postal" className="form-label">
-                Postal Code
-              </label>
-              <input
-                id="pay-postal"
-                name="postalCode"
-                type="text"
-                autoComplete="postal-code"
-                className="input"
-                placeholder="00000"
-                value={postalCode}
-                onChange={(e) => {
-                  setPostalCode(e.target.value);
-                  resetIdempotencyKey();
-                }}
-              />
-            </div>
-          </div>
-
           <div className="form-group">
             <label htmlFor="pay-audit" className="form-label">
               Link to Audit Record (optional)
@@ -570,16 +511,55 @@ export default function PaymentsPage() {
           </div>
         </div>
 
-        {loading ? (
+        {!config.adminAccessConfigured ? (
+          <FeedbackBanner variant="warning">
+            Configure a strong <span className="mono">PAYMENTS_ADMIN_TOKEN</span> (at least 32 characters) in{' '}
+            <span className="mono">backend/.env</span> and restart the backend to access stored payment records.
+          </FeedbackBanner>
+        ) : !adminToken ? (
+          <form onSubmit={handleAdminUnlock} className="form-stack">
+            {adminAccessError && <FeedbackBanner variant="danger">{adminAccessError}</FeedbackBanner>}
+            <div className="form-group">
+              <label htmlFor="payments-admin-token" className="form-label">
+                Payment Administrator Token
+              </label>
+              <input
+                id="payments-admin-token"
+                type="password"
+                autoComplete="off"
+                className="input"
+                value={adminTokenInput}
+                onChange={(event) => setAdminTokenInput(event.target.value)}
+              />
+              <span className="form-help">
+                The token is sent only to the backend and kept in memory for this page session; it is not saved in browser storage.
+              </span>
+            </div>
+            <div>
+              <button type="submit" className="btn btn-primary" disabled={paymentsLoading}>
+                {paymentsLoading ? 'Checking access...' : 'Unlock Payment Records'}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <>
+            <div className="btn-row" style={{ justifyContent: 'flex-end', marginBottom: 12 }}>
+              <span className="form-help">Payment administrator access is active for this page session.</span>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={lockAdminPayments}>
+                Lock Payment Records
+              </button>
+            </div>
+            {adminAccessError && <FeedbackBanner variant="danger">{adminAccessError}</FeedbackBanner>}
+            {paymentsLoading ? (
           <div className="loading-state">
             <Loader2 size={18} className="spinner" />
             <span>Loading payment orders...</span>
           </div>
-        ) : payments.length === 0 ? (
+            ) : payments.length === 0 ? (
           <div className="empty-state">
             <CreditCard size={32} />
             <div className="empty-state-title">No payment orders yet</div>
-            <p>Submit billing details and click Pay Now to create a SkipCash payment order.</p>
+            <p>Payment orders will appear here after they are created.</p>
           </div>
         ) : (
           <div className="table-wrap">
@@ -661,6 +641,8 @@ export default function PaymentsPage() {
               </tbody>
             </table>
           </div>
+            )}
+          </>
         )}
       </div>
     </div>

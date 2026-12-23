@@ -1,5 +1,6 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -41,6 +42,7 @@ describe('Official SkipCash Payment Gateway', () => {
   const secretKey = 'test-secret-key';
   const clientId = 'test-client-id';
   const webhookKey = 'test-webhook-secret-key-for-ci';
+  const adminToken = 'test-payment-admin-token-long-enough-for-ci';
 
   let db;
   let server;
@@ -57,6 +59,7 @@ describe('Official SkipCash Payment Gateway', () => {
     const config = {
       port: 0,
       frontendOrigin: '*',
+      paymentAdminToken: adminToken,
       audit: { timeoutMs: 5000, maxBytes: 1024 * 1024, maxRedirects: 5, userAgent: 'TestAgent/1.0' },
       skipcash: {
         mode: 'sandbox',
@@ -144,6 +147,7 @@ describe('Official SkipCash Payment Gateway', () => {
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('cache-control'), 'no-store');
     assert.equal(data.isConfigured, true);
+    assert.equal(data.adminAccessConfigured, true);
     assert.deepEqual(data.configurationErrors, []);
     assert.equal(serialized.includes(keyId), false);
     assert.equal(serialized.includes(secretKey), false);
@@ -159,6 +163,62 @@ describe('Official SkipCash Payment Gateway', () => {
     assert.equal(JSON.stringify(health).includes(webhookKey), false);
   });
 
+  it('protects administrative payment records and exposes only non-PII public status data', async () => {
+    const createResponse = await fetch(`${baseUrl}/api/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(validCustomer('Private', 'private.customer@example.com')),
+    });
+    const created = await createResponse.json();
+    assert.equal(createResponse.status, 201);
+    assert.equal(JSON.stringify(created).includes('private.customer@example.com'), false);
+    assert.equal('customer_name' in created.payment, false);
+
+    const listWithoutToken = await fetch(`${baseUrl}/api/payments`);
+    assert.equal(listWithoutToken.status, 401);
+    assert.equal((await listWithoutToken.json()).code, 'PAYMENTS_ADMIN_UNAUTHORIZED');
+
+    const listWithWrongToken = await fetch(`${baseUrl}/api/payments`, {
+      headers: { Authorization: 'Bearer invalid-admin-token' },
+    });
+    assert.equal(listWithWrongToken.status, 401);
+
+    const detailWithoutToken = await fetch(`${baseUrl}/api/payments/${created.payment.id}`);
+    assert.equal(detailWithoutToken.status, 401);
+
+    const verifyWithoutToken = await fetch(
+      `${baseUrl}/api/payments/${created.payment.id}/verify`,
+      { method: 'POST' },
+    );
+    assert.equal(verifyWithoutToken.status, 401);
+
+    const listWithToken = await fetch(`${baseUrl}/api/payments`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(listWithToken.status, 200);
+    const listed = await listWithToken.json();
+    assert.equal(listed.payments[0].customer_email, 'private.customer@example.com');
+
+    const detailWithToken = await fetch(`${baseUrl}/api/payments/${created.payment.id}`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(detailWithToken.status, 200);
+    assert.equal((await detailWithToken.json()).payment.customer_email, 'private.customer@example.com');
+
+    const publicStatus = await fetch(
+      `${baseUrl}/api/payments/ref/${encodeURIComponent(created.payment.transaction_id)}`,
+    );
+    assert.equal(publicStatus.status, 200);
+    const publicData = await publicStatus.json();
+    assert.equal(publicData.payment.status, 'pending');
+    assert.equal('customer_name' in publicData.payment, false);
+    assert.equal('customer_email' in publicData.payment, false);
+    assert.equal('customer_phone' in publicData.payment, false);
+    assert.equal('visa_id' in publicData.payment, false);
+    assert.equal('error_message' in publicData.payment, false);
+    assert.equal(JSON.stringify(publicData).includes('private.customer@example.com'), false);
+  });
+
   it('Scenario 1: Payment creation with official PascalCase fields, UUID Uid, exact HMAC-SHA256 order, and payUrl', async () => {
     const createRes = await fetch(`${baseUrl}/api/payments/create`, {
       method: 'POST',
@@ -166,8 +226,8 @@ describe('Official SkipCash Payment Gateway', () => {
       body: JSON.stringify({
         ...validCustomer('John', 'john.doe@example.com'),
         lastName: 'Doe',
-        street: 'Al Sadd Street',
-        city: 'Doha',
+        street: 'Legacy Street',
+        city: 'Legacy City',
         state: 'QA',
         country: 'qa',
         postalCode: '00000',
@@ -206,11 +266,9 @@ describe('Official SkipCash Payment Gateway', () => {
     assert.equal(lastCreateBody.LastName, 'Doe');
     assert.equal(lastCreateBody.Phone, '+97455501234');
     assert.equal(lastCreateBody.Email, 'john.doe@example.com');
-    assert.equal(lastCreateBody.Street, 'Al Sadd Street');
-    assert.equal(lastCreateBody.City, 'Doha');
-    assert.equal(lastCreateBody.State, 'QA');
-    assert.equal(lastCreateBody.Country, 'QA');
-    assert.equal(lastCreateBody.PostalCode, '00000');
+    for (const field of ['Street', 'City', 'State', 'Country', 'PostalCode']) {
+      assert.equal(field in lastCreateBody, false);
+    }
     assert.equal(lastCreateBody.Subject, 'Extended Audit Invoice');
     assert.equal(lastCreateBody.Description, 'Full extended audit package');
     assert.equal(lastCreateBody.Custom2, 'source_web');
@@ -219,22 +277,67 @@ describe('Official SkipCash Payment Gateway', () => {
     assert.equal(lastCreateBody.WebhookUrl, 'https://merchant.example.com/api/payments/webhook');
     assert.equal('Custom3' in lastCreateBody, false); // Empty optional fields strictly omitted
 
+    assert.equal(
+      buildSignaturePayload(lastCreateBody, CREATE_PAYMENT_SIGNATURE_ORDER),
+      `Uid=${lastCreateBody.Uid},KeyId=${keyId},Amount=49.00,FirstName=John,LastName=Doe,Phone=+97455501234,Email=john.doe@example.com,TransactionId=${lastCreateBody.TransactionId},Custom1=${lastCreateBody.Custom1}`,
+    );
     const expectedSig = generateCreatePaymentSignature(lastCreateBody, secretKey);
     assert.equal(lastCreateHeaders.Authorization, expectedSig);
 
-    // Verify signature field ordering omits empty optional fields
-    const sigStr = buildSignaturePayload(
-      { Uid: 'u1', KeyId: 'k1', Amount: '49.00', Email: 'a@b.com', Street: '', TransactionId: 'T1' },
-      CREATE_PAYMENT_SIGNATURE_ORDER,
+    // Verify the full documented canonical order; address fields are omitted when not sent.
+    assert.deepEqual(CREATE_PAYMENT_SIGNATURE_ORDER, [
+      'Uid',
+      'KeyId',
+      'Amount',
+      'FirstName',
+      'LastName',
+      'Phone',
+      'Email',
+      'Street',
+      'City',
+      'State',
+      'Country',
+      'PostalCode',
+      'TransactionId',
+      'Custom1',
+    ]);
+    const signingPayload = {
+      Uid: 'u1',
+      KeyId: 'k1',
+      Amount: '49.00',
+      FirstName: 'John',
+      LastName: 'Doe',
+      Phone: '+97455501234',
+      Email: 'a@b.com',
+      Street: '1 Test St',
+      City: 'Doha',
+      State: 'QA',
+      Country: 'QA',
+      PostalCode: '00000',
+      TransactionId: 'T1',
+      Custom1: 'audit_id:1',
+      Custom2: 'not-signed',
+      Subject: 'not-signed',
+      Description: 'not-signed',
+      ReturnUrl: 'https://example.com/return',
+      WebhookUrl: 'https://example.com/webhook',
+    };
+    const sigStr =
+      'Uid=u1,KeyId=k1,Amount=49.00,FirstName=John,LastName=Doe,Phone=+97455501234,Email=a@b.com,Street=1 Test St,City=Doha,State=QA,Country=QA,PostalCode=00000,TransactionId=T1,Custom1=audit_id:1';
+    assert.equal(buildSignaturePayload(signingPayload, CREATE_PAYMENT_SIGNATURE_ORDER), sigStr);
+    assert.equal(
+      generateCreatePaymentSignature(signingPayload, secretKey),
+      crypto.createHmac('sha256', secretKey).update(sigStr, 'utf8').digest('base64'),
     );
-    assert.equal(sigStr, 'Uid=u1,KeyId=k1,Amount=49.00,Email=a@b.com,TransactionId=T1');
 
-    // Verify billing details persisted in SQLite
+    // Preserve legacy columns while leaving them empty for new transactions.
     const saved = db.prepare('SELECT * FROM payments WHERE id = ?').get(data.payment.id);
     assert.equal(saved.uid, lastCreateBody.Uid);
-    assert.equal(saved.street, 'Al Sadd Street');
-    assert.equal(saved.city, 'Doha');
-    assert.equal(saved.country, 'QA');
+    assert.equal(saved.street, null);
+    assert.equal(saved.city, null);
+    assert.equal(saved.state, null);
+    assert.equal(saved.country, null);
+    assert.equal(saved.postal_code, null);
   });
 
   it('Scenario 2: Successful payment via signed StatusId=2 webhook and verified status persistence', async () => {
@@ -267,7 +370,10 @@ describe('Official SkipCash Payment Gateway', () => {
     assert.equal(data.applied, true);
     assert.equal(data.payment.status, 'paid');
     assert.equal(data.payment.last_status_id, 2);
-    assert.equal(data.payment.visa_id, 'VISA-PAID-001');
+    assert.equal(
+      db.prepare('SELECT visa_id FROM payments WHERE id = ?').get(payment.id).visa_id,
+      'VISA-PAID-001',
+    );
     assert.ok(data.payment.verified_at);
   });
 
@@ -299,6 +405,7 @@ describe('Official SkipCash Payment Gateway', () => {
 
     // StatusId=5 (Rejected) maps to failed
     assert.equal(mapSkipCashStatusId(5), 'failed');
+    assert.equal(mapSkipCashStatusId(6), 'refunded');
 
     // Ensure a late Failed webhook never downgrades an already-Paid order
     const paidCreate = await fetch(`${baseUrl}/api/payments/create`, {
@@ -360,6 +467,99 @@ describe('Official SkipCash Payment Gateway', () => {
     const data = await res.json();
     assert.equal(data.payment.status, 'cancelled');
     assert.equal(data.statusLabel, 'Canceled');
+  });
+
+  it('rejects a signed webhook when PaymentId and TransactionId resolve to different orders', async () => {
+    const first = await (
+      await fetch(`${baseUrl}/api/payments/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(validCustomer('First', 'first@example.com')),
+      })
+    ).json();
+    const second = await (
+      await fetch(`${baseUrl}/api/payments/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(validCustomer('Second', 'second@example.com')),
+      })
+    ).json();
+
+    const payload = {
+      PaymentId: first.payment.provider_reference,
+      Amount: first.payment.amount,
+      StatusId: 2,
+      TransactionId: second.payment.transaction_id,
+    };
+    const response = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: generateWebhookSignature(payload, webhookKey),
+      },
+      body: JSON.stringify(payload),
+    });
+
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).code, 'PAYMENT_REFERENCE_MISMATCH');
+    assert.equal(
+      db.prepare('SELECT status FROM payments WHERE id = ?').get(first.payment.id).status,
+      'pending',
+    );
+    assert.equal(
+      db.prepare('SELECT COUNT(*) AS count FROM payment_events WHERE payment_id = ?').get(first.payment.id).count,
+      0,
+    );
+  });
+
+  it('stores SkipCash StatusId=6 as a distinct refunded payment state', async () => {
+    const { payment } = await (
+      await fetch(`${baseUrl}/api/payments/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(validCustomer('Refund', 'refund@example.com')),
+      })
+    ).json();
+    const paidPayload = {
+      PaymentId: payment.provider_reference,
+      Amount: payment.amount,
+      StatusId: 2,
+      TransactionId: payment.transaction_id,
+    };
+    const paidResponse = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: generateWebhookSignature(paidPayload, webhookKey),
+      },
+      body: JSON.stringify(paidPayload),
+    });
+    assert.equal((await paidResponse.json()).payment.status, 'paid');
+
+    const payload = { ...paidPayload, StatusId: 6 };
+    const response = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: generateWebhookSignature(payload, webhookKey),
+      },
+      body: JSON.stringify(payload),
+    });
+
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).payment.status, 'refunded');
+    assert.equal(db.prepare('SELECT status FROM payments WHERE id = ?').get(payment.id).status, 'refunded');
+
+    const latePaid = { ...paidPayload, StatusId: 2 };
+    const latePaidResponse = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: generateWebhookSignature(latePaid, webhookKey),
+      },
+      body: JSON.stringify(latePaid),
+    });
+    assert.equal((await latePaidResponse.json()).payment.status, 'refunded');
   });
 
   it('Scenario 5: Pending payment including StatusId=0, 1, and 12 (Customer started payment process)', async () => {
@@ -520,7 +720,11 @@ describe('Official SkipCash Payment Gateway', () => {
     assert.equal(w3.duplicate, true);
     assert.equal(w3.event.duplicate_count, 2);
 
-    const detail = await (await fetch(`${baseUrl}/api/payments/${payment.id}`)).json();
+    const detail = await (
+      await fetch(`${baseUrl}/api/payments/${payment.id}`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      })
+    ).json();
     assert.equal(detail.events.length, 1);
   });
 
@@ -630,7 +834,10 @@ describe('Official SkipCash Payment Gateway', () => {
         transactionId: payment.transaction_id,
       },
     };
-    const badVerifyRes = await fetch(`${baseUrl}/api/payments/${payment.id}/verify`, { method: 'POST' });
+    const badVerifyRes = await fetch(`${baseUrl}/api/payments/${payment.id}/verify`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
     assert.equal(badVerifyRes.status, 400);
     assert.equal((await badVerifyRes.json()).code, 'AMOUNT_MISMATCH');
 
@@ -645,7 +852,10 @@ describe('Official SkipCash Payment Gateway', () => {
         transactionId: payment.transaction_id,
       },
     };
-    const badCurrRes = await fetch(`${baseUrl}/api/payments/${payment.id}/verify`, { method: 'POST' });
+    const badCurrRes = await fetch(`${baseUrl}/api/payments/${payment.id}/verify`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
     assert.equal(badCurrRes.status, 400);
     assert.equal((await badCurrRes.json()).code, 'CURRENCY_MISMATCH');
   });
@@ -674,6 +884,7 @@ describe('Official SkipCash Payment Gateway', () => {
 
     const verifyRes = await fetch(`${baseUrl}/api/payments/${payment.transaction_id}/verify`, {
       method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
     });
     assert.equal(verifyRes.status, 200);
     const verifyData = await verifyRes.json();
@@ -686,6 +897,37 @@ describe('Official SkipCash Payment Gateway', () => {
       `https://skipcashtest.azurewebsites.net/api/v1/payments/${payment.provider_reference}`,
     );
     assert.equal(lastVerifyRequest.headers.Authorization, clientId);
+  });
+
+  it('keeps customer status verification public while excluding customer PII', async () => {
+    const { payment } = await (
+      await fetch(`${baseUrl}/api/payments/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(validCustomer('Public Status', 'public.status@example.com')),
+      })
+    ).json();
+    nextVerifyResponse = {
+      isSuccess: true,
+      resultObj: {
+        id: payment.provider_reference,
+        statusId: 2,
+        amount: payment.amount,
+        currency: payment.currency,
+        transactionId: payment.transaction_id,
+      },
+    };
+
+    const response = await fetch(
+      `${baseUrl}/api/payments/status/${encodeURIComponent(payment.transaction_id)}/verify`,
+      { method: 'POST' },
+    );
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.payment.status, 'paid');
+    assert.equal('customer_name' in body.payment, false);
+    assert.equal('customer_email' in body.payment, false);
+    assert.equal(JSON.stringify(body).includes('public.status@example.com'), false);
   });
 
   it('accepts john doe across camelCase, snake_case, PascalCase, and customerName while rejecting empty/whitespace names', async () => {
@@ -708,7 +950,8 @@ describe('Official SkipCash Payment Gateway', () => {
       assert.equal(lastCreateBody.FirstName, 'john');
       assert.equal(lastCreateBody.LastName, 'doe');
       assert.equal(lastCreateHeaders.Authorization, generateCreatePaymentSignature(lastCreateBody, secretKey));
-      assert.equal(data.payment.customer_name, 'john doe');
+      const saved = db.prepare('SELECT customer_name FROM payments WHERE id = ?').get(data.payment.id);
+      assert.equal(saved.customer_name, 'john doe');
       assert.ok(data.payUrl);
     }
 
@@ -738,14 +981,14 @@ describe('Official SkipCash Payment Gateway', () => {
     assert.equal(badEmail.status, 400);
   });
 
-  it('requires SkipCash-required billing fields and enforces documented field limits before contacting the gateway', async () => {
+  it('requires shopper contact fields and rejects invalid inputs before contacting the gateway', async () => {
     const before = payCounter;
     const invalidInputs = [
+      { lastName: 'MissingFirst', email: 'missing-first@example.com', phone: '+97455501234' },
       { firstName: 'MissingPhone', lastName: 'Customer', email: 'missing-phone@example.com' },
       { firstName: 'MissingLast', email: 'missing-last@example.com', phone: '+97455501234' },
+      { firstName: 'MissingEmail', lastName: 'Customer', phone: '+97455501234' },
       { ...validCustomer('LongPhone', 'long-phone@example.com'), phone: '+974123456789012' },
-      { ...validCustomer('LongStreet', 'long-street@example.com'), street: 'S'.repeat(61) },
-      { ...validCustomer('LongAddress', 'long-address@example.com'), street: 'S'.repeat(30), city: 'C'.repeat(21) },
     ];
 
     for (const input of invalidInputs) {
@@ -794,6 +1037,7 @@ describe('Official SkipCash Payment Gateway', () => {
       const configRes = await fetch(`${uUrl}/api/payments/config`);
       const configData = await configRes.json();
       assert.equal(configData.isConfigured, false);
+      assert.equal(configData.adminAccessConfigured, false);
       assert.ok(configData.configurationErrors.includes('SKIPCASH_KEY_ID is required.'));
       assert.ok(configData.configurationErrors.includes('SKIPCASH_CLIENT_ID is required for payment verification.'));
 
@@ -806,6 +1050,10 @@ describe('Official SkipCash Payment Gateway', () => {
       const data = await res.json();
       assert.equal(data.code, 'SKIPCASH_NOT_CONFIGURED');
       assert.equal(unconfDb.prepare('SELECT COUNT(*) AS c FROM payments').get().c, 0);
+
+      const adminListRes = await fetch(`${uUrl}/api/payments`);
+      assert.equal(adminListRes.status, 503);
+      assert.equal((await adminListRes.json()).code, 'PAYMENTS_ADMIN_NOT_CONFIGURED');
     } finally {
       uServer.close();
       unconfDb.close();
@@ -897,25 +1145,64 @@ describe('Official SkipCash Payment Gateway', () => {
         CREATE TABLE payments (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           audit_id INTEGER,
+          uid TEXT,
           transaction_id TEXT NOT NULL UNIQUE,
+          idempotency_key TEXT UNIQUE,
           service_name TEXT NOT NULL,
+          subject TEXT,
+          description TEXT,
+          custom1 TEXT,
           amount TEXT NOT NULL,
           currency TEXT NOT NULL,
           customer_name TEXT,
           customer_email TEXT,
           customer_phone TEXT,
+          street TEXT,
+          city TEXT,
+          state TEXT,
+          country TEXT,
+          postal_code TEXT,
           provider_reference TEXT UNIQUE,
+          visa_id TEXT,
           checkout_url TEXT,
+          return_url TEXT,
           status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'failed')),
           mode TEXT NOT NULL CHECK (mode IN ('sandbox', 'simulated')),
           last_status_id INTEGER,
+          verified_at TEXT,
           error_message TEXT,
           created_at TEXT NOT NULL DEFAULT (datetime('now')),
           updated_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
         INSERT INTO payments (
-          transaction_id, service_name, amount, currency, provider_reference, status, mode
-        ) VALUES ('AUDIT-LEGACY-1', 'Extended Website Audit', '49.00', 'QAR', 'SIM-LEGACY-1', 'paid', 'simulated');
+          uid, transaction_id, idempotency_key, service_name, subject, description, custom1,
+          amount, currency, customer_name, customer_email, customer_phone,
+          street, city, state, country, postal_code, provider_reference, checkout_url, return_url,
+          status, mode, last_status_id, verified_at, error_message
+        ) VALUES (
+          'legacy-uid', 'AUDIT-LEGACY-1', 'legacy-idem', 'Extended Website Audit',
+          'Legacy subject', 'Legacy description', 'legacy custom', '49.00', 'QAR',
+          'Legacy Customer', 'legacy@example.com', '+97455501234',
+          'Legacy Street', 'Doha', 'Doha', 'QA', '00000', 'SIM-LEGACY-1',
+          'https://checkout.example/legacy', 'http://localhost/return',
+          'paid', 'simulated', 2, '2025-01-02 03:04:05', 'legacy error'
+        );
+        CREATE TABLE payment_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          payment_id INTEGER NOT NULL REFERENCES payments(id) ON DELETE CASCADE,
+          event_key TEXT NOT NULL UNIQUE,
+          provider_reference TEXT,
+          status_id INTEGER,
+          mapped_status TEXT NOT NULL,
+          signature_verified INTEGER NOT NULL CHECK (signature_verified IN (0, 1)),
+          duplicate_count INTEGER NOT NULL DEFAULT 0,
+          received_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO payment_events (
+          payment_id, event_key, provider_reference, status_id, mapped_status, signature_verified
+        )
+        SELECT id, 'legacy-payment-event', provider_reference, 2, 'paid', 1
+        FROM payments WHERE transaction_id = 'AUDIT-LEGACY-1';
       `);
       legacyDb.close();
 
@@ -923,6 +1210,23 @@ describe('Official SkipCash Payment Gateway', () => {
       const preserved = migrated.prepare("SELECT * FROM payments WHERE transaction_id = 'AUDIT-LEGACY-1'").get();
       assert.equal(preserved.status, 'paid');
       assert.equal(preserved.amount, '49.00');
+      assert.equal(preserved.uid, 'legacy-uid');
+      assert.equal(preserved.idempotency_key, 'legacy-idem');
+      assert.equal(preserved.subject, 'Legacy subject');
+      assert.equal(preserved.description, 'Legacy description');
+      assert.equal(preserved.custom1, 'legacy custom');
+      assert.equal(preserved.customer_email, 'legacy@example.com');
+      assert.equal(preserved.street, 'Legacy Street');
+      assert.equal(preserved.city, 'Doha');
+      assert.equal(preserved.country, 'QA');
+      assert.equal(preserved.checkout_url, 'https://checkout.example/legacy');
+      assert.equal(preserved.return_url, 'http://localhost/return');
+      assert.equal(preserved.verified_at, '2025-01-02 03:04:05');
+      assert.equal(
+        migrated.prepare("SELECT event_key FROM payment_events WHERE event_key = 'legacy-payment-event'").get().event_key,
+        'legacy-payment-event',
+      );
+      assert.deepEqual(migrated.prepare('PRAGMA foreign_key_check').all(), []);
 
       const remainingMessageTable = migrated
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'message_attempts'")
@@ -942,6 +1246,16 @@ describe('Official SkipCash Payment Gateway', () => {
           street, city, country, provider_reference, status, mode, environment
         ) VALUES ('u-1', 'AUDIT-CANCEL-NEW', 'idem-mig-1', 'Extended Website Audit', '49.00', 'QAR', 'Main St', 'Doha', 'QA', 'SC-NEW-1', 'cancelled', 'sandbox', 'sandbox')
       `).run();
+
+      migrated.prepare(`
+        INSERT INTO payments (
+          transaction_id, service_name, amount, currency, status, mode, environment, last_status_id
+        ) VALUES ('AUDIT-REFUNDED', 'Extended Website Audit', '49.00', 'QAR', 'refunded', 'sandbox', 'sandbox', 6)
+      `).run();
+      assert.equal(
+        migrated.prepare("SELECT status FROM payments WHERE transaction_id = 'AUDIT-REFUNDED'").get().status,
+        'refunded',
+      );
       const inserted = migrated.prepare("SELECT * FROM payments WHERE transaction_id = 'AUDIT-CANCEL-NEW'").get();
       assert.equal(inserted.status, 'cancelled');
       assert.equal(inserted.city, 'Doha');

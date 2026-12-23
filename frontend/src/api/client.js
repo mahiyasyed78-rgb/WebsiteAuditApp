@@ -63,8 +63,14 @@ export const api = {
 
   // Payments (SkipCash)
   getPaymentConfig: () => request('/payments/config', { cache: 'no-store' }),
-  getPayments: () => request('/payments'),
-  getPaymentById: (id) => request(`/payments/${encodeURIComponent(id)}`),
+  getPayments: (adminToken) =>
+    request('/payments', {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    }),
+  getPaymentById: (id, adminToken) =>
+    request(`/payments/${encodeURIComponent(id)}`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    }),
   getPaymentByReference: (ref) => request(`/payments/ref/${encodeURIComponent(ref)}`),
   createPayment: (payload, idempotencyKey) =>
     request('/payments/create', {
@@ -72,8 +78,13 @@ export const api = {
       headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
       body: JSON.stringify(idempotencyKey ? { ...payload, idempotencyKey } : payload),
     }),
-  verifyPayment: (id) =>
+  verifyPayment: (id, adminToken) =>
     request(`/payments/${encodeURIComponent(id)}/verify`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    }),
+  verifyPaymentByReference: (ref) =>
+    request(`/payments/status/${encodeURIComponent(ref)}/verify`, {
       method: 'POST',
     }),
 

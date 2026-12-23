@@ -87,7 +87,7 @@ export function createDatabase(databasePath) {
       visa_id TEXT,
       checkout_url TEXT,
       return_url TEXT,
-      status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'cancelled', 'failed')),
+      status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'cancelled', 'failed', 'refunded')),
       mode TEXT NOT NULL CHECK (mode IN ('sandbox', 'production', 'simulated')),
       environment TEXT NOT NULL DEFAULT 'sandbox',
       last_status_id INTEGER,
@@ -337,8 +337,7 @@ function migrateNotificationsTablesIfNeeded(db) {
 }
 
 /**
- * Safely migrates pre-existing payments tables created before 'cancelled', 'production',
- * idempotency_key, environment, visa_id, and verified_at were added.
+ * Safely migrates pre-existing payments tables while preserving existing payment columns and rows.
  */
 function migratePaymentsTableIfNeeded(db) {
   const tableInfo = db
@@ -350,6 +349,7 @@ function migratePaymentsTableIfNeeded(db) {
   const needsRebuild =
     !sql.includes("'cancelled'") ||
     !sql.includes("'production'") ||
+    !sql.includes("'refunded'") ||
     !sql.includes('idempotency_key') ||
     !sql.includes('environment') ||
     !sql.includes('visa_id') ||
@@ -363,10 +363,42 @@ function migratePaymentsTableIfNeeded(db) {
   );
 
   if (needsRebuild) {
-    const selectIdempotencyKey = columns.has('idempotency_key') ? 'idempotency_key' : 'NULL';
-    const selectVisaId = columns.has('visa_id') ? 'visa_id' : 'NULL';
-    const selectEnvironment = columns.has('environment') ? 'environment' : "COALESCE(mode, 'sandbox')";
-    const selectVerifiedAt = columns.has('verified_at') ? 'verified_at' : 'NULL';
+    const sourceColumn = (name, fallback = 'NULL') => (columns.has(name) ? `"${name}"` : fallback);
+    const paymentColumns = [
+      ['id', sourceColumn('id')],
+      ['audit_id', sourceColumn('audit_id')],
+      ['uid', sourceColumn('uid')],
+      ['transaction_id', sourceColumn('transaction_id')],
+      ['idempotency_key', sourceColumn('idempotency_key')],
+      ['service_name', sourceColumn('service_name')],
+      ['subject', sourceColumn('subject')],
+      ['description', sourceColumn('description')],
+      ['custom1', sourceColumn('custom1')],
+      ['amount', sourceColumn('amount')],
+      ['currency', sourceColumn('currency')],
+      ['customer_name', sourceColumn('customer_name')],
+      ['customer_email', sourceColumn('customer_email')],
+      ['customer_phone', sourceColumn('customer_phone')],
+      ['street', sourceColumn('street')],
+      ['city', sourceColumn('city')],
+      ['state', sourceColumn('state')],
+      ['country', sourceColumn('country')],
+      ['postal_code', sourceColumn('postal_code')],
+      ['provider_reference', sourceColumn('provider_reference')],
+      ['visa_id', sourceColumn('visa_id')],
+      ['checkout_url', sourceColumn('checkout_url')],
+      ['return_url', sourceColumn('return_url')],
+      ['status', sourceColumn('status')],
+      ['mode', sourceColumn('mode', "'sandbox'")],
+      ['environment', sourceColumn('environment', columns.has('mode') ? "COALESCE(mode, 'sandbox')" : "'sandbox'")],
+      ['last_status_id', sourceColumn('last_status_id')],
+      ['verified_at', sourceColumn('verified_at')],
+      ['error_message', sourceColumn('error_message')],
+      ['created_at', sourceColumn('created_at', "datetime('now')")],
+      ['updated_at', sourceColumn('updated_at', "datetime('now')")],
+    ];
+    const insertColumns = paymentColumns.map(([name]) => name).join(', ');
+    const selectColumns = paymentColumns.map(([, expression]) => expression).join(', ');
 
     db.exec('PRAGMA foreign_keys = OFF;');
     db.exec('BEGIN TRANSACTION;');
@@ -380,13 +412,23 @@ function migratePaymentsTableIfNeeded(db) {
           service_name TEXT NOT NULL,
           amount TEXT NOT NULL,
           currency TEXT NOT NULL,
+          uid TEXT,
           customer_name TEXT,
           customer_email TEXT,
           customer_phone TEXT,
+          subject TEXT,
+          description TEXT,
+          custom1 TEXT,
+          street TEXT,
+          city TEXT,
+          state TEXT,
+          country TEXT,
+          postal_code TEXT,
           provider_reference TEXT UNIQUE,
           visa_id TEXT,
           checkout_url TEXT,
-          status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'cancelled', 'failed')),
+          return_url TEXT,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'cancelled', 'failed', 'refunded')),
           mode TEXT NOT NULL CHECK (mode IN ('sandbox', 'production', 'simulated')),
           environment TEXT NOT NULL DEFAULT 'sandbox',
           last_status_id INTEGER,
@@ -396,17 +438,8 @@ function migratePaymentsTableIfNeeded(db) {
           updated_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
 
-        INSERT INTO payments_new (
-          id, audit_id, transaction_id, idempotency_key, service_name, amount, currency,
-          customer_name, customer_email, customer_phone, provider_reference, visa_id,
-          checkout_url, status, mode, environment, last_status_id, verified_at,
-          error_message, created_at, updated_at
-        )
-        SELECT
-          id, audit_id, transaction_id, ${selectIdempotencyKey}, service_name, amount, currency,
-          customer_name, customer_email, customer_phone, provider_reference, ${selectVisaId},
-          checkout_url, status, mode, ${selectEnvironment}, last_status_id, ${selectVerifiedAt},
-          error_message, created_at, updated_at
+        INSERT INTO payments_new (${insertColumns})
+        SELECT ${selectColumns}
         FROM payments;
 
         DROP TABLE payments;
@@ -423,7 +456,7 @@ function migratePaymentsTableIfNeeded(db) {
     }
   }
 
-  // Safely append optional billing & official SkipCash metadata columns if absent
+  // Safely append optional metadata columns for older databases not rebuilt above.
   const refreshedColumns = new Set(
     db
       .prepare('PRAGMA table_info(payments)')

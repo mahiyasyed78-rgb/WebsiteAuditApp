@@ -9,6 +9,7 @@ import {
   Clock,
   CheckCircle2,
   XCircle,
+  RotateCcw,
   Bell,
 } from 'lucide-react';
 import { api } from '../api/client.js';
@@ -67,6 +68,7 @@ export default function DashboardPage() {
     paidPayments: 0,
     cancelledPayments: 0,
     failedPayments: 0,
+    refundedPayments: 0,
   };
   const integrations = data?.integrations || {
     skipcashMode: 'sandbox',
@@ -159,6 +161,15 @@ export default function DashboardPage() {
           </div>
           <div className="stat-value">{stats.paidPayments}</div>
           <div className="stat-meta">Confirmed via notification</div>
+        </div>
+
+        <div className="stat-card">
+          <div className="stat-top">
+            <span>Refunded Payments</span>
+            <RotateCcw size={17} />
+          </div>
+          <div className="stat-value">{stats.refundedPayments || 0}</div>
+          <div className="stat-meta">Confirmed refund status</div>
         </div>
 
         <div className="stat-card">

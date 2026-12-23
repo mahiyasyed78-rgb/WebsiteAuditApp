@@ -3,7 +3,8 @@ import crypto from 'node:crypto';
 /**
  * Official SkipCash create-payment signature field order:
  * https://dev.skipcash.app/doc/authentication/
- * Uid, KeyId, Amount, FirstName, LastName, Phone, Email, Street, City, State, Country, PostalCode, TransactionId, Custom1
+ * Uid, KeyId, Amount, FirstName, LastName, Phone, Email, Street, City, State,
+ * Country, PostalCode, TransactionId, Custom1
  */
 export const CREATE_PAYMENT_SIGNATURE_ORDER = [
   'Uid',
@@ -188,9 +189,16 @@ export function mapSkipCashStatusId(statusId) {
   const numeric = Number(statusId);
   if (numeric === 2) return 'paid';
   if (numeric === 3) return 'cancelled';
+  if (numeric === 6) return 'refunded';
   if ([0, 1, 7, 12].includes(numeric)) return 'pending';
-  if ([4, 5, 6, 8].includes(numeric)) return 'failed';
+  if ([4, 5, 8].includes(numeric)) return 'failed';
   return 'pending';
+}
+
+function preserveFinalPaymentStatus(currentStatus, incomingStatus) {
+  if (currentStatus === 'refunded') return 'refunded';
+  if (currentStatus === 'paid' && !['paid', 'refunded'].includes(incomingStatus)) return 'paid';
+  return incomingStatus;
 }
 
 function getFieldValue(obj, key) {
@@ -374,6 +382,39 @@ export function serializePaymentForClient(payment) {
   };
 }
 
+export function serializePaymentStatusForClient(payment) {
+  if (!payment) return null;
+  return {
+    id: payment.id,
+    audit_id: payment.audit_id ?? null,
+    transaction_id: payment.transaction_id,
+    provider_reference: payment.provider_reference ?? null,
+    service_name: payment.service_name,
+    amount: payment.amount,
+    currency: payment.currency,
+    checkout_url: payment.checkout_url ?? null,
+    status: payment.status,
+    mode: payment.mode,
+    environment: payment.environment || payment.mode,
+    last_status_id: payment.last_status_id ?? null,
+    verified_at: payment.verified_at ?? null,
+    created_at: payment.created_at,
+    updated_at: payment.updated_at,
+  };
+}
+
+export function serializePaymentEventForStatus(event) {
+  if (!event) return null;
+  return {
+    id: event.id,
+    status_id: event.status_id,
+    mapped_status: event.mapped_status,
+    signature_verified: event.signature_verified,
+    duplicate_count: event.duplicate_count,
+    received_at: event.received_at,
+  };
+}
+
 /**
  * Creates a real SkipCash payment order via POST {baseUrl}/api/v1/payments.
  * - Requires SKIPCASH_KEY_ID and SKIPCASH_SECRET_KEY (returns 503 if unconfigured — never mocks!).
@@ -426,7 +467,7 @@ export async function createExtendedAuditPayment(db, input, skipcashConfig, depe
       });
 
       return {
-        payment: serializePaymentForClient(existing),
+        payment: serializePaymentStatusForClient(existing),
         payUrl: existing.checkout_url,
         paymentId: existing.provider_reference,
         transactionId: existing.transaction_id,
@@ -454,15 +495,16 @@ export async function createExtendedAuditPayment(db, input, skipcashConfig, depe
       lastName = parts.slice(1).join(' ');
     }
   }
-  const fullName = [firstName, lastName].filter(Boolean).join(' ').trim();
-
   const email = normalizeOptionalString(input.email || input.customerEmail);
   const phone = normalizeOptionalString(input.phone || input.customerPhone);
-  const street = normalizeOptionalString(input.street);
-  const city = normalizeOptionalString(input.city);
-  const state = normalizeOptionalString(input.state);
-  const country = normalizeOptionalString(input.country)?.toUpperCase();
-  const postalCode = normalizeOptionalString(input.postalCode);
+  if (!firstName || !lastName || !email || !phone) {
+    const err = new Error('First name, last name, email, and phone are required to create a SkipCash payment.');
+    err.code = 'VALIDATION_ERROR';
+    err.statusCode = 400;
+    throw err;
+  }
+  const fullName = [firstName, lastName].filter(Boolean).join(' ').trim();
+
   const custom1 =
     normalizeOptionalString(input.custom1) ||
     (input.auditId ? `audit_id:${input.auditId}` : 'extended_audit');
@@ -482,11 +524,6 @@ export async function createExtendedAuditPayment(db, input, skipcashConfig, depe
     LastName: lastName,
     Phone: phone,
     Email: email,
-    Street: street,
-    City: city,
-    State: state,
-    Country: country,
-    PostalCode: postalCode,
     TransactionId: transactionId,
     Custom1: custom1,
     ExpiryDate: input.expiryDate,
@@ -503,6 +540,18 @@ export async function createExtendedAuditPayment(db, input, skipcashConfig, depe
   const requestPayload = buildCreatePaymentPayload(rawFields);
   const endpoint = `${skipcashConfig.baseUrl.replace(/\/+$/, '')}/api/v1/payments`;
   const signature = generateCreatePaymentSignature(requestPayload, secretKey);
+  logPayment('info', 'payment_create_request', {
+    environment,
+    apiHost: new URL(endpoint).host,
+    keyIdValidGuid: GUID_PATTERN.test(keyId),
+    hasSecretKey: Boolean(secretKey),
+    hasClientId: Boolean(normalizeOptionalString(skipcashConfig.clientId)),
+    amountIsString: typeof requestPayload.Amount === 'string',
+    amountFormatValid: typeof requestPayload.Amount === 'string' && AMOUNT_PATTERN.test(requestPayload.Amount),
+    signedFields: CREATE_PAYMENT_SIGNATURE_ORDER.filter((field) =>
+      Object.prototype.hasOwnProperty.call(requestPayload, field),
+    ),
+  });
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15_000);
@@ -547,11 +596,11 @@ export async function createExtendedAuditPayment(db, input, skipcashConfig, depe
       fullName || null,
       email || null,
       phone || null,
-      street || null,
-      city || null,
-      state || null,
-      country || null,
-      postalCode || null,
+      null,
+      null,
+      null,
+      null,
+      null,
       returnUrl || null,
       environment,
       environment,
@@ -568,7 +617,7 @@ export async function createExtendedAuditPayment(db, input, skipcashConfig, depe
     const err = new Error(errMsg);
     err.code = 'SKIPCASH_NETWORK_ERROR';
     err.statusCode = 502;
-    err.payment = serializePaymentForClient(failedPayment);
+    err.payment = serializePaymentStatusForClient(failedPayment);
     throw err;
   } finally {
     clearTimeout(timer);
@@ -607,11 +656,11 @@ export async function createExtendedAuditPayment(db, input, skipcashConfig, depe
       fullName || null,
       email || null,
       phone || null,
-      street || null,
-      city || null,
-      state || null,
-      country || null,
-      postalCode || null,
+      null,
+      null,
+      null,
+      null,
+      null,
       returnUrl || null,
       providerReference,
       environment,
@@ -625,11 +674,12 @@ export async function createExtendedAuditPayment(db, input, skipcashConfig, depe
       httpStatus: response.status,
       environment,
       gatewayResponseReceived: true,
+      providerErrorCategory: classifySkipCashError(data, response.status),
     });
     const err = new Error(errMsg);
     err.code = response.status === 401 ? 'SKIPCASH_AUTH_ERROR' : 'SKIPCASH_API_ERROR';
     err.statusCode = 502;
-    err.payment = serializePaymentForClient(failedPayment);
+    err.payment = serializePaymentStatusForClient(failedPayment);
     throw err;
   }
 
@@ -663,11 +713,11 @@ export async function createExtendedAuditPayment(db, input, skipcashConfig, depe
     fullName || null,
     email || null,
     phone || null,
-    street || null,
-    city || null,
-    state || null,
-    country || null,
-    postalCode || null,
+    null,
+    null,
+    null,
+    null,
+    null,
     returnUrl || null,
     providerReference,
     payUrl,
@@ -689,7 +739,7 @@ export async function createExtendedAuditPayment(db, input, skipcashConfig, depe
   });
 
   return {
-    payment: serializePaymentForClient(payment),
+    payment: serializePaymentStatusForClient(payment),
     payUrl,
     paymentId: providerReference,
     transactionId,
@@ -727,6 +777,16 @@ function extractSkipCashErrorMessage(data, httpStatus, fallbackMessage) {
   return httpStatus && (httpStatus < 200 || httpStatus >= 300)
     ? `SkipCash returned HTTP ${httpStatus}.`
     : fallbackMessage;
+}
+
+function classifySkipCashError(data, httpStatus) {
+  const message = extractSkipCashErrorMessage(data, httpStatus, '').toLowerCase();
+  if (/signature.{0,30}(?:does not match|invalid)|(?:does not match|invalid).{0,30}signature/.test(message)) {
+    return 'signature_mismatch';
+  }
+  if (httpStatus === 401 || httpStatus === 403) return 'authentication_rejected';
+  if (httpStatus >= 400) return 'provider_rejected';
+  return 'invalid_provider_response';
 }
 
 /**
@@ -936,14 +996,10 @@ export async function verifyPaymentWithSkipCash(db, identifier, skipcashConfig, 
     );
   }
 
-  let statusChanged = false;
-  let nextStatus = payment.status;
-  if (payment.status === 'paid' && mappedStatus !== 'paid') {
-    nextStatus = 'paid';
-  } else if (payment.status !== mappedStatus || payment.last_status_id !== statusId) {
-    statusChanged = true;
-    nextStatus = mappedStatus;
-  }
+  const nextStatus = preserveFinalPaymentStatus(payment.status, mappedStatus);
+  const statusChanged =
+    nextStatus !== payment.status ||
+    (nextStatus === mappedStatus && payment.last_status_id !== statusId);
 
   db.prepare(`
     UPDATE payments
@@ -1012,30 +1068,9 @@ export function processPaymentNotification(db, payload, authorizationHeader, ski
     throw err;
   }
 
-  // Locate payment record by provider_reference (PaymentId) or transaction_id
-  let payment = null;
-  if (paymentId) {
-    payment = db.prepare('SELECT * FROM payments WHERE provider_reference = ?').get(String(paymentId));
-  }
-  if (!payment && transactionId) {
-    payment = db.prepare('SELECT * FROM payments WHERE transaction_id = ?').get(String(transactionId));
-  }
-
-  if (!payment) {
-    logPayment('warn', 'webhook_payment_not_found', {
-      hasPaymentId: Boolean(paymentId),
-      hasTransactionId: Boolean(transactionId),
-      statusId,
-    });
-    const err = new Error('Referenced payment order was not found.');
-    err.code = 'PAYMENT_NOT_FOUND';
-    err.statusCode = 404;
-    throw err;
-  }
-
   // Require and verify HMAC-SHA256 webhook signature strictly
   if (!skipcashConfig.webhookKey) {
-    logPayment('error', 'webhook_key_missing', { paymentId: payment.id });
+    logPayment('error', 'webhook_key_missing');
     const err = new Error('Webhook verification key (SKIPCASH_WEBHOOK_KEY) is not configured on the server.');
     err.code = 'WEBHOOK_KEY_MISSING';
     err.statusCode = 500;
@@ -1045,12 +1080,44 @@ export function processPaymentNotification(db, payload, authorizationHeader, ski
   const signatureVerified = verifyWebhookSignature(payload, authorizationHeader, skipcashConfig.webhookKey);
   if (!signatureVerified) {
     logPayment('warn', 'webhook_signature_rejected', {
-      paymentId: payment.id,
-      transactionId: payment.transaction_id,
+      hasPaymentId: Boolean(paymentId),
+      hasTransactionId: Boolean(transactionId),
     });
     const err = new Error('Invalid webhook Authorization signature. Notification rejected.');
     err.code = 'INVALID_SIGNATURE';
     err.statusCode = 401;
+    throw err;
+  }
+
+  // When both provider identifiers are present, they must resolve to the same order.
+  const paymentById = paymentId
+    ? db.prepare('SELECT * FROM payments WHERE provider_reference = ?').get(String(paymentId))
+    : null;
+  const paymentByTransaction = transactionId
+    ? db.prepare('SELECT * FROM payments WHERE transaction_id = ?').get(String(transactionId))
+    : null;
+  if (
+    paymentId &&
+    transactionId &&
+    (paymentById || paymentByTransaction) &&
+    (!paymentById || !paymentByTransaction || paymentById.id !== paymentByTransaction.id)
+  ) {
+    const err = new Error('PaymentId and TransactionId do not identify the same payment order.');
+    err.code = 'PAYMENT_REFERENCE_MISMATCH';
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const payment = paymentById || paymentByTransaction;
+  if (!payment) {
+    logPayment('warn', 'webhook_payment_not_found', {
+      hasPaymentId: Boolean(paymentId),
+      hasTransactionId: Boolean(transactionId),
+      statusId,
+    });
+    const err = new Error('Referenced payment order was not found.');
+    err.code = 'PAYMENT_NOT_FOUND';
+    err.statusCode = 404;
     throw err;
   }
 
@@ -1103,7 +1170,7 @@ export function processPaymentNotification(db, payload, authorizationHeader, ski
       statusId,
       statusLabel: SKIPCASH_STATUS_LABELS[statusId] || 'Unknown',
       message: 'Duplicate payment notification acknowledged safely without repeating state changes.',
-      payment: serializePaymentForClient(refreshedPayment),
+      payment: serializePaymentStatusForClient(refreshedPayment),
       event: refreshedEvent,
     };
   }
@@ -1123,22 +1190,21 @@ export function processPaymentNotification(db, payload, authorizationHeader, ski
 
   // Never downgrade a previously paid order due to delayed/out-of-order webhooks
   let applied = false;
-  let nextStatus = payment.status;
-  if (payment.status === 'paid' && mappedStatus !== 'paid') {
-    applied = false;
-    nextStatus = 'paid';
-  } else if (payment.status !== mappedStatus || payment.last_status_id !== statusId) {
+  const nextStatus = preserveFinalPaymentStatus(payment.status, mappedStatus);
+  if (
+    nextStatus !== payment.status ||
+    (nextStatus === mappedStatus && payment.last_status_id !== statusId)
+  ) {
     db.prepare(`
       UPDATE payments
       SET status = ?,
           last_status_id = ?,
           visa_id = COALESCE(?, visa_id),
-          verified_at = CASE WHEN ? = 'paid' THEN datetime('now') ELSE verified_at END,
+          verified_at = CASE WHEN ? IN ('paid', 'refunded') THEN datetime('now') ELSE verified_at END,
           updated_at = datetime('now')
       WHERE id = ?
-    `).run(mappedStatus, statusId, visaId ? String(visaId) : null, mappedStatus, payment.id);
+    `).run(nextStatus, statusId, visaId ? String(visaId) : null, nextStatus, payment.id);
     applied = true;
-    nextStatus = mappedStatus;
   }
 
   const updatedPayment = db.prepare('SELECT * FROM payments WHERE id = ?').get(payment.id);
@@ -1161,7 +1227,7 @@ export function processPaymentNotification(db, payload, authorizationHeader, ski
     message: applied
       ? `Payment status updated to "${nextStatus}" (${SKIPCASH_STATUS_LABELS[statusId]}).`
       : `Notification logged; payment remained "${nextStatus}".`,
-    payment: serializePaymentForClient(updatedPayment),
+    payment: serializePaymentStatusForClient(updatedPayment),
     event: eventRecord,
   };
 }
