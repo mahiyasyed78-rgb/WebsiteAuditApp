@@ -63,6 +63,12 @@ const STATUS_META = {
     description:
       'This payment was cancelled before completion. You can safely start a new payment when ready.',
   },
+  expired: {
+    icon: Clock,
+    className: 'status-hero-cancelled',
+    title: 'Payment Expired',
+    description: 'SkipCash confirmed that this payment link has expired. You can safely start a new payment.',
+  },
   failed: {
     icon: XCircle,
     className: 'status-hero-failed',
@@ -136,6 +142,8 @@ export default function PaymentStatusPage() {
               ? 'danger'
               : res.payment.status === 'cancelled'
                 ? 'warning'
+                : res.payment.status === 'expired'
+                  ? 'warning'
                 : res.payment.status === 'refunded'
                   ? 'warning'
                   : 'info',
@@ -183,9 +191,11 @@ export default function PaymentStatusPage() {
   const meta = STATUS_META[payment?.status] || STATUS_META.pending;
   const StatusIcon = meta.icon;
   const statusIdLabel =
-    payment?.last_status_id !== null && payment?.last_status_id !== undefined
-      ? STATUS_ID_LABELS[payment.last_status_id] || `Status ${payment.last_status_id}`
-      : null;
+    payment?.status === 'expired'
+      ? 'Expired'
+      : payment?.last_status_id !== null && payment?.last_status_id !== undefined
+        ? STATUS_ID_LABELS[payment.last_status_id] || `Status ${payment.last_status_id}`
+        : null;
 
   return (
     <div>
@@ -269,7 +279,7 @@ export default function PaymentStatusPage() {
                     Continue to SkipCash Checkout <ExternalLink size={13} />
                   </a>
                 )}
-                {(payment.status === 'failed' || payment.status === 'cancelled') && (
+                {(payment.status === 'failed' || payment.status === 'cancelled' || payment.status === 'expired') && (
                   <Link
                     to={payment.audit_id ? `/payments?auditId=${payment.audit_id}` : '/payments'}
                     className="btn btn-primary btn-sm"

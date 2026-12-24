@@ -340,6 +340,32 @@ describe('Official SkipCash Payment Gateway', () => {
     assert.equal(saved.postal_code, null);
   });
 
+  it('never marks a payment paid from the creation response alone', async () => {
+    nextCreateResponse = {
+      status: 200,
+      body: {
+        isSuccess: true,
+        resultObj: {
+          id: 'sc-created-but-not-verified',
+          payUrl: 'https://skipcashtest.azurewebsites.net/pay/unverified',
+          statusId: 2,
+        },
+      },
+    };
+    const response = await fetch(`${baseUrl}/api/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(validCustomer('Create Status', 'create-status@example.com')),
+    });
+    assert.equal(response.status, 201);
+    const data = await response.json();
+    assert.equal(data.payment.status, 'pending');
+    assert.equal(
+      db.prepare('SELECT status FROM payments WHERE id = ?').get(data.payment.id).status,
+      'pending',
+    );
+  });
+
   it('Scenario 2: Successful payment via signed StatusId=2 webhook and verified status persistence', async () => {
     const createRes = await fetch(`${baseUrl}/api/payments/create`, {
       method: 'POST',
@@ -498,6 +524,34 @@ describe('Official SkipCash Payment Gateway', () => {
         Authorization: generateWebhookSignature(payload, webhookKey),
       },
       body: JSON.stringify(payload),
+    });
+
+    it('uses a signed TransactionId when SkipCash sends an unknown retry PaymentId', async () => {
+      const { payment } = await (
+        await fetch(`${baseUrl}/api/payments/create`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(validCustomer('Retry Callback', 'retry-callback@example.com')),
+        })
+      ).json();
+      const payload = {
+        PaymentId: 'provider-generated-retry-payment',
+        Amount: payment.amount,
+        StatusId: 4,
+        TransactionId: payment.transaction_id,
+      };
+      const response = await fetch(`${baseUrl}/api/payments/webhook`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: generateWebhookSignature(payload, webhookKey),
+        },
+        body: JSON.stringify(payload),
+      });
+
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).payment.status, 'failed');
+      assert.equal(db.prepare('SELECT COUNT(*) AS count FROM payments WHERE transaction_id = ?').get(payment.transaction_id).count, 1);
     });
 
     assert.equal(response.status, 400);
@@ -728,7 +782,7 @@ describe('Official SkipCash Payment Gateway', () => {
     assert.equal(detail.events.length, 1);
   });
 
-  it('Scenario 9: Multiple payment attempts create unique TransactionIds while Idempotency-Key prevents accidental duplicates', async () => {
+  it('Scenario 9: Pending orders suppress repeated creates until verified failed', async () => {
     const attempt1 = await (
       await fetch(`${baseUrl}/api/payments/create`, {
         method: 'POST',
@@ -737,14 +791,41 @@ describe('Official SkipCash Payment Gateway', () => {
       })
     ).json();
 
-    const attempt2 = await (
-      await fetch(`${baseUrl}/api/payments/create`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'idem-multi-2' },
-        body: JSON.stringify(validCustomer('Multi', 'multi@example.com')),
-      })
-    ).json();
+    nextVerifyResponse = {
+      isSuccess: true,
+      resultObj: {
+        id: attempt1.payment.provider_reference,
+        statusId: 1,
+        amount: attempt1.payment.amount,
+        currency: attempt1.payment.currency,
+        transactionId: attempt1.payment.transaction_id,
+      },
+    };
+    const pendingRetry = await fetch(`${baseUrl}/api/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'idem-multi-2' },
+      body: JSON.stringify(validCustomer('Multi', 'multi@example.com')),
+    });
+    assert.equal(pendingRetry.status, 409);
+    assert.equal((await pendingRetry.json()).code, 'PAYMENT_PENDING');
 
+    nextVerifyResponse = {
+      isSuccess: true,
+      resultObj: {
+        id: attempt1.payment.provider_reference,
+        statusId: 4,
+        amount: attempt1.payment.amount,
+        currency: attempt1.payment.currency,
+        transactionId: attempt1.payment.transaction_id,
+      },
+    };
+    const attempt2Response = await fetch(`${baseUrl}/api/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'idem-multi-2' },
+      body: JSON.stringify(validCustomer('Multi', 'multi@example.com')),
+    });
+    assert.equal(attempt2Response.status, 201);
+    const attempt2 = await attempt2Response.json();
     assert.notEqual(attempt1.transactionId, attempt2.transactionId);
     assert.notEqual(attempt1.paymentId, attempt2.paymentId);
 
@@ -760,6 +841,14 @@ describe('Official SkipCash Payment Gateway', () => {
     assert.equal(dupData.duplicate, true);
     assert.equal(dupData.payment.id, attempt1.payment.id);
     assert.equal(payCounter, before);
+
+    const customerConflict = await fetch(`${baseUrl}/api/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'idem-multi-1' },
+      body: JSON.stringify(validCustomer('Different', 'different@example.com')),
+    });
+    assert.equal(customerConflict.status, 409);
+    assert.equal((await customerConflict.json()).code, 'IDEMPOTENCY_CONFLICT');
 
     // Conflicting reuse of Idempotency-Key fails with 409
     const audit = db
@@ -777,6 +866,25 @@ describe('Official SkipCash Payment Gateway', () => {
       }),
     });
     assert.equal(conflictRes.status, 409);
+  });
+
+  it('suppresses concurrent duplicate payment requests with different idempotency keys', async () => {
+    const before = payCounter;
+    const requests = ['idem-concurrent-1', 'idem-concurrent-2'].map((key) =>
+      fetch(`${baseUrl}/api/payments/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
+        body: JSON.stringify(validCustomer('Concurrent', 'concurrent@example.com')),
+      }),
+    );
+    const responses = await Promise.all(requests);
+
+    assert.deepEqual(responses.map((response) => response.status).sort(), [201, 409]);
+    assert.equal(payCounter, before + 1);
+    const paymentCount = db
+      .prepare('SELECT COUNT(*) AS count FROM payments WHERE customer_email = ?')
+      .get('concurrent@example.com').count;
+    assert.equal(paymentCount, 1);
   });
 
   it('Scenario 10: Incorrect payment amounts rejected across create, webhook, and verification', async () => {
@@ -930,13 +1038,53 @@ describe('Official SkipCash Payment Gateway', () => {
     assert.equal(JSON.stringify(body).includes('public.status@example.com'), false);
   });
 
+  it('allows a new order only after verified gateway expiry and updates the existing record', async () => {
+    const { payment } = await (
+      await fetch(`${baseUrl}/api/payments/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(validCustomer('Expired', 'expired@example.com')),
+      })
+    ).json();
+
+    nextVerifyResponse = {
+      isSuccess: true,
+      resultObj: {
+        id: payment.provider_reference,
+        statusId: 3,
+        status: 'expired',
+        amount: payment.amount,
+        currency: payment.currency,
+        transactionId: payment.transaction_id,
+      },
+    };
+    const verifyResponse = await fetch(
+      `${baseUrl}/api/payments/status/${encodeURIComponent(payment.transaction_id)}/verify`,
+      { method: 'POST' },
+    );
+    assert.equal(verifyResponse.status, 200);
+    assert.equal((await verifyResponse.json()).payment.status, 'expired');
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM payments WHERE id = ?').get(payment.id).count, 1);
+
+    const retry = await fetch(`${baseUrl}/api/payments/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(validCustomer('Expired', 'expired@example.com')),
+    });
+    assert.equal(retry.status, 201);
+    assert.equal(
+      db.prepare('SELECT COUNT(*) AS count FROM payments WHERE customer_email = ?').get('expired@example.com').count,
+      2,
+    );
+  });
+
   it('accepts john doe across camelCase, snake_case, PascalCase, and customerName while rejecting empty/whitespace names', async () => {
     const formats = [
-      { firstName: 'john', lastName: 'doe', email: 'john@example.com', phone: '+97455501234' },
-      { first_name: '  john  ', last_name: '  doe  ', customer_email: 'john@example.com', customer_phone: '+97455501234' },
-      { FirstName: 'john', LastName: 'doe', Email: 'john@example.com', Phone: '+97455501234' },
-      { customerName: 'john doe', email: 'john@example.com', phone: '+97455501234' },
-      { customer_name: 'john doe', email: 'john@example.com', phone: '+97455501234' },
+      { firstName: 'john', lastName: 'doe', email: 'john-camel@example.com', phone: '+97455501234' },
+      { first_name: '  john  ', last_name: '  doe  ', customer_email: 'john-snake@example.com', customer_phone: '+97455501234' },
+      { FirstName: 'john', LastName: 'doe', Email: 'john-pascal@example.com', Phone: '+97455501234' },
+      { customerName: 'john doe', email: 'john-name@example.com', phone: '+97455501234' },
+      { customer_name: 'john doe', email: 'john-snake-name@example.com', phone: '+97455501234' },
     ];
 
     for (const payload of formats) {
@@ -1259,6 +1407,15 @@ describe('Official SkipCash Payment Gateway', () => {
       const inserted = migrated.prepare("SELECT * FROM payments WHERE transaction_id = 'AUDIT-CANCEL-NEW'").get();
       assert.equal(inserted.status, 'cancelled');
       assert.equal(inserted.city, 'Doha');
+      migrated.prepare(`
+        INSERT INTO payments (
+          transaction_id, service_name, amount, currency, status, mode, environment
+        ) VALUES ('AUDIT-EXPIRED', 'Extended Website Audit', '49.00', 'QAR', 'expired', 'sandbox', 'sandbox')
+      `).run();
+      assert.equal(
+        migrated.prepare("SELECT status FROM payments WHERE transaction_id = 'AUDIT-EXPIRED'").get().status,
+        'expired',
+      );
     } finally {
       if (migrated) migrated.close();
       fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

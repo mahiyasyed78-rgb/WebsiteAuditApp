@@ -9,6 +9,7 @@ const STATUS_MAP = {
   pending: { label: 'Pending', cls: 'badge-warning' },
   cancelled: { label: 'Cancelled', cls: 'badge-neutral' },
   canceled: { label: 'Cancelled', cls: 'badge-neutral' },
+  expired: { label: 'Expired', cls: 'badge-neutral' },
   failed: { label: 'Failed', cls: 'badge-danger' },
   mock: { label: 'Mock Mode', cls: 'badge-warning' },
   simulated: { label: 'Simulated', cls: 'badge-warning' },

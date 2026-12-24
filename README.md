@@ -26,6 +26,8 @@ A full-stack **Website Audit** web application built with React, Vite, Node.js, 
    - Implements the official **SkipCash Sandbox API** (`POST https://skipcashtest.azurewebsites.net/api/v1/payments`) with Base64 HMAC-SHA256 signing using the exact documented field ordering.
    - Verifies webhook signatures (`Authorization` header) with `crypto.timingSafeEqual` using `SKIPCASH_WEBHOOK_KEY`.
    - Handles repeated notifications **idempotently** via `payment_events.event_key` (`UNIQUE`) and prevents downgrading `paid` orders.
+   - Reserves pending orders before contacting SkipCash, suppresses repeated requests, and verifies an existing pending order before allowing a retry.
+   - Confirms gateway status using the server-side payment lookup and matches the returned payment ID, transaction ID, amount, and currency before updating an order.
    - Never collects card details and never marks orders `paid` on browser return.
    - Never creates simulated payments when credentials are missing or invalid.
 6. **Outreach Drafts**: Pre-written LinkedIn promotional post with target audience, CTA, and a performance metric. Never published automatically.

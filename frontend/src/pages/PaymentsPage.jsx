@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   CreditCard,
@@ -65,6 +65,7 @@ export default function PaymentsPage() {
   const [idempotencyKey, setIdempotencyKey] = useState(createIdempotencyKey);
 
   const [submitting, setSubmitting] = useState(false);
+  const submitLockRef = useRef(false);
   const [redirecting, setRedirecting] = useState(false);
   const [busyPaymentId, setBusyPaymentId] = useState(null);
   const [feedback, setFeedback] = useState(null);
@@ -148,7 +149,8 @@ export default function PaymentsPage() {
 
   async function handlePayNow(event) {
     event.preventDefault();
-    if (submitting || redirecting) return;
+    if (submitLockRef.current || submitting || redirecting) return;
+    submitLockRef.current = true;
     setFeedback(null);
 
     // Read DOM values as a fallback so browser autofill / extensions that skip onChange still submit properly
@@ -207,9 +209,19 @@ export default function PaymentsPage() {
       });
       await loadAll();
     } catch (err) {
-      setFeedback({ variant: 'danger', text: err.message || 'Could not initiate payment.' });
+      if (err.payload?.payment) setLatestOrder(err.payload.payment);
+      setFeedback({
+        variant:
+          err.code === 'PAYMENT_PENDING' ||
+          err.code === 'PAYMENT_STATUS_UNVERIFIED' ||
+          err.payload?.payment?.status === 'pending'
+            ? 'warning'
+            : 'danger',
+        text: err.message || 'Could not initiate payment.',
+      });
       await loadAll().catch(() => {});
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   }

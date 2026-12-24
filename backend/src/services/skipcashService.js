@@ -55,6 +55,10 @@ export const SKIPCASH_STATUS_LABELS = Object.freeze({
   12: 'Customer started payment process',
 });
 
+const SKIPCASH_TEXT_STATUS_LABELS = Object.freeze({
+  expired: 'Expired',
+});
+
 const KNOWN_STATUS_IDS = new Set([0, 1, 2, 3, 4, 5, 6, 7, 8, 12]);
 const AMOUNT_PATTERN = /^\d+(\.\d{1,2})?$/;
 const GUID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -198,6 +202,9 @@ export function mapSkipCashStatusId(statusId) {
 function preserveFinalPaymentStatus(currentStatus, incomingStatus) {
   if (currentStatus === 'refunded') return 'refunded';
   if (currentStatus === 'paid' && !['paid', 'refunded'].includes(incomingStatus)) return 'paid';
+  if (['failed', 'cancelled', 'expired'].includes(currentStatus) && incomingStatus === 'pending') {
+    return currentStatus;
+  }
   return incomingStatus;
 }
 
@@ -213,6 +220,152 @@ function normalizeOptionalString(value) {
   if (value === undefined || value === null) return undefined;
   const trimmed = String(value).trim();
   return trimmed === '' ? undefined : trimmed;
+}
+
+function findMatchingPendingPayments(db, input) {
+  const identityClauses = [];
+  const params = [];
+  if (input.auditId) {
+    identityClauses.push('audit_id = ?');
+    params.push(input.auditId);
+  }
+  const email = normalizeOptionalString(input.email || input.customerEmail);
+  if (email) {
+    identityClauses.push('LOWER(customer_email) = LOWER(?)');
+    params.push(email);
+  }
+  if (identityClauses.length === 0) return [];
+
+  return db.prepare(`
+    SELECT * FROM payments
+    WHERE status = 'pending'
+      AND mode IN ('sandbox', 'production')
+      AND (${identityClauses.join(' OR ')})
+    ORDER BY datetime(created_at) DESC, id DESC
+  `).all(...params);
+}
+
+function createPendingPaymentError(payment, code = 'PAYMENT_PENDING') {
+  const err = new Error(
+    code === 'PAYMENT_STATUS_UNVERIFIED'
+      ? 'An existing payment is still pending and could not be verified. Do not start another payment until its status is confirmed.'
+      : 'An existing payment is still pending. Complete or verify that payment before starting another one.',
+  );
+  err.code = code;
+  err.statusCode = 409;
+  err.payment = serializePaymentStatusForClient(payment);
+  return err;
+}
+
+async function verifyMatchingPendingPayments(db, input, skipcashConfig, dependencies) {
+  const pendingPayments = findMatchingPendingPayments(db, input);
+  for (const pendingPayment of pendingPayments) {
+    if (!pendingPayment.provider_reference) {
+      throw createPendingPaymentError(pendingPayment);
+    }
+
+    try {
+      await verifyPaymentWithSkipCash(
+        db,
+        pendingPayment.transaction_id,
+        skipcashConfig,
+        dependencies,
+      );
+    } catch (verificationError) {
+      logPayment('warn', 'pending_payment_status_unverified', {
+        paymentId: pendingPayment.id,
+        errorCode: verificationError.code || 'SKIPCASH_VERIFY_ERROR',
+      });
+      const currentPayment = db.prepare('SELECT * FROM payments WHERE id = ?').get(pendingPayment.id);
+      throw createPendingPaymentError(currentPayment, 'PAYMENT_STATUS_UNVERIFIED');
+    }
+
+    const verifiedPayment = db.prepare('SELECT * FROM payments WHERE id = ?').get(pendingPayment.id);
+    if (!['failed', 'cancelled', 'expired'].includes(verifiedPayment.status)) {
+      throw createPendingPaymentError(verifiedPayment);
+    }
+  }
+}
+
+function reservePaymentRecord(db, paymentFields) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (paymentFields.idempotencyKey) {
+      const existing = db
+        .prepare('SELECT * FROM payments WHERE idempotency_key = ?')
+        .get(paymentFields.idempotencyKey);
+      if (existing) {
+        const sameAudit = (existing.audit_id || null) === (paymentFields.auditId || null);
+        const sameAmount = Math.abs(Number.parseFloat(existing.amount) - Number.parseFloat(paymentFields.amount)) <= 0.001;
+        const sameEmail =
+          String(existing.customer_email || '').trim().toLowerCase() ===
+          String(paymentFields.email || '').trim().toLowerCase();
+        const samePhone = String(existing.customer_phone || '').trim() === String(paymentFields.phone || '').trim();
+        if (!sameAudit || !sameAmount || !sameEmail || !samePhone) {
+          const err = new Error('Idempotency key was already used for a different payment request.');
+          err.code = 'IDEMPOTENCY_CONFLICT';
+          err.statusCode = 409;
+          throw err;
+        }
+        db.exec('COMMIT');
+        return { existing };
+      }
+    }
+
+    const pendingPayment = findMatchingPendingPayments(db, paymentFields)[0];
+    if (pendingPayment) throw createPendingPaymentError(pendingPayment);
+
+    const result = db.prepare(`
+      INSERT INTO payments (
+        audit_id, uid, transaction_id, idempotency_key, service_name, subject, description, custom1,
+        amount, currency, customer_name, customer_email, customer_phone, return_url,
+        status, mode, environment
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+    `).run(
+      paymentFields.auditId,
+      paymentFields.uid,
+      paymentFields.transactionId,
+      paymentFields.idempotencyKey,
+      paymentFields.serviceName,
+      paymentFields.subject,
+      paymentFields.description,
+      paymentFields.custom1,
+      paymentFields.amount,
+      paymentFields.currency,
+      paymentFields.fullName,
+      paymentFields.email,
+      paymentFields.phone,
+      paymentFields.returnUrl,
+      paymentFields.environment,
+      paymentFields.environment,
+    );
+    const payment = db.prepare('SELECT * FROM payments WHERE id = ?').get(Number(result.lastInsertRowid));
+    db.exec('COMMIT');
+    return { payment };
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch (rollbackError) {
+      if (!String(rollbackError.message || '').includes('no transaction is active')) throw rollbackError;
+    }
+    throw err;
+  }
+}
+
+function duplicatePaymentResult(payment, fallbackEnvironment) {
+  return {
+    payment: serializePaymentStatusForClient(payment),
+    payUrl: payment.checkout_url,
+    paymentId: payment.provider_reference,
+    transactionId: payment.transaction_id,
+    amount: payment.amount,
+    currency: payment.currency,
+    status: payment.status,
+    mode: payment.mode,
+    environment: payment.environment || fallbackEnvironment,
+    duplicate: true,
+    note: 'Duplicate payment request detected. Returned existing payment order without creating a new charge.',
+  };
 }
 
 /**
@@ -442,6 +595,8 @@ export async function createExtendedAuditPayment(db, input, skipcashConfig, depe
   const serviceName = skipcashConfig.serviceName;
   const environment = skipcashConfig.environment === 'production' ? 'production' : 'sandbox';
   const idempotencyKey = normalizeOptionalString(input.idempotencyKey) || null;
+  const email = normalizeOptionalString(input.email || input.customerEmail);
+  const phone = normalizeOptionalString(input.phone || input.customerPhone);
 
   // Prevent duplicate payment creation when same Idempotency-Key is supplied
   if (idempotencyKey) {
@@ -449,11 +604,11 @@ export async function createExtendedAuditPayment(db, input, skipcashConfig, depe
     if (existing) {
       const sameAudit = (existing.audit_id || null) === (input.auditId || null);
       const sameAmount = Math.abs(Number.parseFloat(existing.amount) - Number.parseFloat(amount)) <= 0.001;
-      if (!sameAudit || !sameAmount) {
-        logPayment('warn', 'idempotency_conflict', {
-          paymentId: existing.id,
-          transactionId: existing.transaction_id,
-        });
+      const sameEmail =
+        String(existing.customer_email || '').trim().toLowerCase() === String(email || '').trim().toLowerCase();
+      const samePhone = String(existing.customer_phone || '').trim() === String(phone || '').trim();
+      if (!sameAudit || !sameAmount || !sameEmail || !samePhone) {
+        logPayment('warn', 'idempotency_conflict');
         const err = new Error('Idempotency key was already used for a different payment request.');
         err.code = 'IDEMPOTENCY_CONFLICT';
         err.statusCode = 409;
@@ -461,24 +616,10 @@ export async function createExtendedAuditPayment(db, input, skipcashConfig, depe
       }
 
       logPayment('info', 'duplicate_create_suppressed', {
-        paymentId: existing.id,
-        transactionId: existing.transaction_id,
         status: existing.status,
       });
 
-      return {
-        payment: serializePaymentStatusForClient(existing),
-        payUrl: existing.checkout_url,
-        paymentId: existing.provider_reference,
-        transactionId: existing.transaction_id,
-        amount: existing.amount,
-        currency: existing.currency,
-        status: existing.status,
-        mode: existing.mode,
-        environment: existing.environment || environment,
-        duplicate: true,
-        note: 'Duplicate payment request detected. Returned existing payment order without creating a new charge.',
-      };
+      return duplicatePaymentResult(existing, environment);
     }
   }
 
@@ -495,14 +636,13 @@ export async function createExtendedAuditPayment(db, input, skipcashConfig, depe
       lastName = parts.slice(1).join(' ');
     }
   }
-  const email = normalizeOptionalString(input.email || input.customerEmail);
-  const phone = normalizeOptionalString(input.phone || input.customerPhone);
   if (!firstName || !lastName || !email || !phone) {
     const err = new Error('First name, last name, email, and phone are required to create a SkipCash payment.');
     err.code = 'VALIDATION_ERROR';
     err.statusCode = 400;
     throw err;
   }
+  await verifyMatchingPendingPayments(db, input, skipcashConfig, dependencies);
   const fullName = [firstName, lastName].filter(Boolean).join(' ').trim();
 
   const custom1 =
@@ -553,6 +693,31 @@ export async function createExtendedAuditPayment(db, input, skipcashConfig, depe
     ),
   });
 
+  const reservation = reservePaymentRecord(db, {
+    auditId: input.auditId || null,
+    uid,
+    transactionId,
+    idempotencyKey,
+    serviceName,
+    subject,
+    description,
+    custom1,
+    amount,
+    currency,
+    fullName: fullName || null,
+    email: email || null,
+    phone: phone || null,
+    returnUrl: returnUrl || null,
+    environment,
+  });
+  if (reservation.existing) {
+    logPayment('info', 'duplicate_create_suppressed', {
+      status: reservation.existing.status,
+    });
+    return duplicatePaymentResult(reservation.existing, environment);
+  }
+  const reservedPayment = reservation.payment;
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15_000);
   let response;
@@ -574,50 +739,20 @@ export async function createExtendedAuditPayment(db, input, skipcashConfig, depe
         ? 'SkipCash API request timed out.'
         : `Could not reach SkipCash API: ${networkErr.message || 'network error'}`;
 
-    const stmt = db.prepare(`
-      INSERT INTO payments (
-        audit_id, uid, transaction_id, idempotency_key, service_name, subject, description, custom1,
-        amount, currency, customer_name, customer_email, customer_phone,
-        street, city, state, country, postal_code, return_url,
-        provider_reference, checkout_url, status, mode, environment, error_message
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'failed', ?, ?, ?)
-    `);
-    const result = stmt.run(
-      input.auditId || null,
-      uid,
-      transactionId,
-      idempotencyKey,
-      serviceName,
-      subject,
-      description,
-      custom1,
-      amount,
-      currency,
-      fullName || null,
-      email || null,
-      phone || null,
-      null,
-      null,
-      null,
-      null,
-      null,
-      returnUrl || null,
-      environment,
-      environment,
-      errMsg,
-    );
-    const failedPayment = db.prepare('SELECT * FROM payments WHERE id = ?').get(Number(result.lastInsertRowid));
+    db.prepare(`
+      UPDATE payments
+      SET error_message = ?, updated_at = datetime('now')
+      WHERE id = ?
+    `).run(errMsg, reservedPayment.id);
+    const uncertainPayment = db.prepare('SELECT * FROM payments WHERE id = ?').get(reservedPayment.id);
     logPayment('error', 'payment_create_network_error', {
-      paymentId: failedPayment.id,
-      transactionId,
       environment,
       gatewayResponseReceived: false,
-      error: errMsg,
     });
     const err = new Error(errMsg);
     err.code = 'SKIPCASH_NETWORK_ERROR';
     err.statusCode = 502;
-    err.payment = serializePaymentStatusForClient(failedPayment);
+    err.payment = serializePaymentStatusForClient(uncertainPayment);
     throw err;
   } finally {
     clearTimeout(timer);
@@ -627,50 +762,22 @@ export async function createExtendedAuditPayment(db, input, skipcashConfig, depe
   const payUrl = resultObj.payUrl || resultObj.PayUrl || null;
   const providerReference = resultObj.id || resultObj.Id || resultObj.paymentId || resultObj.PaymentId || null;
 
-  if (!response.ok || data?.isSuccess === false || !payUrl) {
+  const definitiveRejection =
+    data?.isSuccess === false || (response.status >= 400 && response.status < 500);
+  if (definitiveRejection) {
     const errMsg = extractSkipCashErrorMessage(
       data,
       response.status,
-      'SkipCash response did not include resultObj.payUrl.',
+      'SkipCash rejected the payment request.',
     );
 
-    const stmt = db.prepare(`
-      INSERT INTO payments (
-        audit_id, uid, transaction_id, idempotency_key, service_name, subject, description, custom1,
-        amount, currency, customer_name, customer_email, customer_phone,
-        street, city, state, country, postal_code, return_url,
-        provider_reference, checkout_url, status, mode, environment, error_message
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'failed', ?, ?, ?)
-    `);
-    const result = stmt.run(
-      input.auditId || null,
-      uid,
-      transactionId,
-      idempotencyKey,
-      serviceName,
-      subject,
-      description,
-      custom1,
-      amount,
-      currency,
-      fullName || null,
-      email || null,
-      phone || null,
-      null,
-      null,
-      null,
-      null,
-      null,
-      returnUrl || null,
-      providerReference,
-      environment,
-      environment,
-      errMsg,
-    );
-    const failedPayment = db.prepare('SELECT * FROM payments WHERE id = ?').get(Number(result.lastInsertRowid));
+    db.prepare(`
+      UPDATE payments
+      SET provider_reference = ?, status = 'failed', error_message = ?, updated_at = datetime('now')
+      WHERE id = ?
+    `).run(providerReference, errMsg, reservedPayment.id);
+    const failedPayment = db.prepare('SELECT * FROM payments WHERE id = ?').get(reservedPayment.id);
     logPayment('error', 'payment_create_rejected', {
-      paymentId: failedPayment.id,
-      transactionId,
       httpStatus: response.status,
       environment,
       gatewayResponseReceived: true,
@@ -683,58 +790,55 @@ export async function createExtendedAuditPayment(db, input, skipcashConfig, depe
     throw err;
   }
 
-  const initialStatusId = getFieldValue(resultObj, 'StatusId');
-  const mappedInitialStatus =
-    initialStatusId !== undefined && initialStatusId !== null && KNOWN_STATUS_IDS.has(Number(initialStatusId))
-      ? mapSkipCashStatusId(Number(initialStatusId))
-      : 'pending';
-  // Never treat initial create response as paid without webhook/GET verification
-  const safeInitialStatus = mappedInitialStatus === 'paid' ? 'pending' : mappedInitialStatus;
+  if (!response.ok || !payUrl || !providerReference) {
+    const errMsg = !payUrl
+      ? 'SkipCash did not return a checkout URL.'
+      : !providerReference
+        ? 'SkipCash did not return a payment reference.'
+        : `SkipCash returned HTTP ${response.status} without confirming payment creation.`;
+    db.prepare(`
+      UPDATE payments
+      SET provider_reference = ?, error_message = ?, updated_at = datetime('now')
+      WHERE id = ?
+    `).run(providerReference, errMsg, reservedPayment.id);
+    const uncertainPayment = db.prepare('SELECT * FROM payments WHERE id = ?').get(reservedPayment.id);
+    logPayment('error', 'payment_create_response_unverified', {
+      httpStatus: response.status,
+      environment,
+      hasProviderReference: Boolean(providerReference),
+      hasCheckoutUrl: Boolean(payUrl),
+    });
+    const err = new Error(errMsg);
+    err.code = 'SKIPCASH_INCOMPLETE_RESPONSE';
+    err.statusCode = 502;
+    err.payment = serializePaymentStatusForClient(uncertainPayment);
+    throw err;
+  }
 
-  const stmt = db.prepare(`
-    INSERT INTO payments (
-      audit_id, uid, transaction_id, idempotency_key, service_name, subject, description, custom1,
-      amount, currency, customer_name, customer_email, customer_phone,
-      street, city, state, country, postal_code, return_url,
-      provider_reference, checkout_url, status, mode, environment, last_status_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  const insertResult = stmt.run(
-    input.auditId || null,
-    uid,
-    transactionId,
-    idempotencyKey,
-    serviceName,
-    subject,
-    description,
-    custom1,
-    amount,
-    currency,
-    fullName || null,
-    email || null,
-    phone || null,
-    null,
-    null,
-    null,
-    null,
-    null,
-    returnUrl || null,
+  const initialStatusId = getFieldValue(resultObj, 'StatusId');
+  const safeInitialStatus = 'pending';
+
+  db.prepare(`
+    UPDATE payments
+    SET provider_reference = ?,
+        checkout_url = ?,
+        status = ?,
+        last_status_id = ?,
+        error_message = NULL,
+        updated_at = datetime('now')
+    WHERE id = ?
+  `).run(
     providerReference,
     payUrl,
     safeInitialStatus,
-    environment,
-    environment,
     initialStatusId !== undefined && initialStatusId !== null ? Number(initialStatusId) : 0,
+    reservedPayment.id,
   );
-
-  const payment = db.prepare('SELECT * FROM payments WHERE id = ?').get(Number(insertResult.lastInsertRowid));
+  const payment = db.prepare('SELECT * FROM payments WHERE id = ?').get(reservedPayment.id);
   logPayment('info', 'payment_created', {
-    paymentId: payment.id,
-    transactionId,
-    providerReference,
-    amount,
-    currency,
     environment,
+    status: payment.status,
+    hasProviderReference: Boolean(payment.provider_reference),
     gatewayResponseReceived: true,
   });
 
@@ -849,6 +953,9 @@ export async function verifyPaymentWithSkipCash(db, identifier, skipcashConfig, 
   }
   const endpoint = `${baseUrl.replace(/\/+$/, '')}/api/v1/payments/${encodeURIComponent(payment.provider_reference)}`;
 
+  logPayment('info', 'payment_verification_started', {
+    environment: payment.environment || payment.mode,
+  });
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15_000);
   let response;
@@ -869,10 +976,8 @@ export async function verifyPaymentWithSkipCash(db, identifier, skipcashConfig, 
         ? 'SkipCash verification request timed out.'
         : `Could not reach SkipCash verification API: ${networkErr.message || 'network error'}`;
     logPayment('error', 'payment_verify_network_error', {
-      paymentId: payment.id,
-      providerReference: payment.provider_reference,
+      environment: payment.environment || payment.mode,
       gatewayResponseReceived: false,
-      error: errMsg,
     });
     const err = new Error(errMsg);
     err.code = 'SKIPCASH_NETWORK_ERROR';
@@ -888,8 +993,7 @@ export async function verifyPaymentWithSkipCash(db, identifier, skipcashConfig, 
       data?.ErrorMessage ||
       `SkipCash verification returned HTTP ${response.status}.`;
     logPayment('error', 'payment_verify_failed', {
-      paymentId: payment.id,
-      providerReference: payment.provider_reference,
+      environment: payment.environment || payment.mode,
       httpStatus: response.status,
       gatewayResponseReceived: true,
     });
@@ -907,8 +1011,7 @@ export async function verifyPaymentWithSkipCash(db, identifier, skipcashConfig, 
   const transactionIdRaw = getFieldValue(resultObj, 'TransactionId');
   const visaIdRaw = getFieldValue(resultObj, 'VisaId');
 
-  // Verify returned Payment ID matches when provided
-  if (returnedId !== undefined && returnedId !== null && String(returnedId) !== '' && String(returnedId) !== payment.provider_reference) {
+  if (returnedId === undefined || returnedId === null || String(returnedId) !== payment.provider_reference) {
     const err = new Error('Verified Payment ID does not match the recorded SkipCash reference.');
     err.code = 'PAYMENT_ID_MISMATCH';
     err.statusCode = 400;
@@ -923,52 +1026,47 @@ export async function verifyPaymentWithSkipCash(db, identifier, skipcashConfig, 
     throw err;
   }
 
-  // Verify amount matches stored order amount when returned
-  if (amountRaw !== undefined && amountRaw !== null && String(amountRaw) !== '') {
-    const expectedNum = Number.parseFloat(payment.amount);
-    const receivedNum = Number.parseFloat(String(amountRaw));
-    if (!Number.isFinite(receivedNum) || Math.abs(expectedNum - receivedNum) > 0.001) {
-      logPayment('error', 'payment_verify_amount_mismatch', {
-        paymentId: payment.id,
-        expected: payment.amount,
-        received: String(amountRaw),
-      });
-      const err = new Error('Verified payment amount does not match the recorded order amount.');
-      err.code = 'AMOUNT_MISMATCH';
-      err.statusCode = 400;
-      throw err;
-    }
+  // Require matching order details before accepting the gateway status.
+  if (amountRaw === undefined || amountRaw === null || !AMOUNT_PATTERN.test(String(amountRaw).trim())) {
+    const err = new Error('SkipCash verification did not return a valid payment amount.');
+    err.code = 'INVALID_VERIFIED_AMOUNT';
+    err.statusCode = 502;
+    throw err;
+  }
+  const expectedNum = Number.parseFloat(payment.amount);
+  const receivedNum = Number.parseFloat(String(amountRaw));
+  if (!Number.isFinite(receivedNum) || Math.abs(expectedNum - receivedNum) > 0.001) {
+    logPayment('error', 'payment_verify_amount_mismatch');
+    const err = new Error('Verified payment amount does not match the recorded order amount.');
+    err.code = 'AMOUNT_MISMATCH';
+    err.statusCode = 400;
+    throw err;
   }
 
-  // Verify currency matches when returned
-  if (currencyRaw !== undefined && currencyRaw !== null && String(currencyRaw).trim() !== '') {
-    if (String(currencyRaw).trim().toUpperCase() !== String(payment.currency).toUpperCase()) {
-      logPayment('error', 'payment_verify_currency_mismatch', {
-        paymentId: payment.id,
-        expected: payment.currency,
-        received: String(currencyRaw),
-      });
-      const err = new Error('Verified payment currency does not match the recorded order currency.');
-      err.code = 'CURRENCY_MISMATCH';
-      err.statusCode = 400;
-      throw err;
-    }
+  if (currencyRaw === undefined || currencyRaw === null || String(currencyRaw).trim() === '') {
+    const err = new Error('SkipCash verification did not return a payment currency.');
+    err.code = 'INVALID_VERIFIED_CURRENCY';
+    err.statusCode = 502;
+    throw err;
+  }
+  if (String(currencyRaw).trim().toUpperCase() !== String(payment.currency).toUpperCase()) {
+    logPayment('error', 'payment_verify_currency_mismatch');
+    const err = new Error('Verified payment currency does not match the recorded order currency.');
+    err.code = 'CURRENCY_MISMATCH';
+    err.statusCode = 400;
+    throw err;
   }
 
-  // Verify merchant TransactionId matches when returned
-  if (
-    transactionIdRaw !== undefined &&
-    transactionIdRaw !== null &&
-    String(transactionIdRaw) !== '' &&
-    String(transactionIdRaw) !== payment.transaction_id
-  ) {
+  if (transactionIdRaw === undefined || transactionIdRaw === null || String(transactionIdRaw) !== payment.transaction_id) {
     const err = new Error('Verified TransactionId does not match the recorded payment order.');
     err.code = 'TRANSACTION_ID_MISMATCH';
     err.statusCode = 400;
     throw err;
   }
 
-  const mappedStatus = mapSkipCashStatusId(statusId);
+  const statusText = normalizeOptionalString(getFieldValue(resultObj, 'Status'))?.toLowerCase();
+  const mappedStatus = statusText === 'expired' ? 'expired' : mapSkipCashStatusId(statusId);
+  const statusLabel = SKIPCASH_TEXT_STATUS_LABELS[statusText] || SKIPCASH_STATUS_LABELS[statusId] || 'Unknown';
   const eventKey = crypto
     .createHash('sha256')
     .update(
@@ -1017,12 +1115,11 @@ export async function verifyPaymentWithSkipCash(db, identifier, skipcashConfig, 
     .all(payment.id);
 
   logPayment('info', 'payment_verified', {
-    paymentId: updatedPayment.id,
-    providerReference: updatedPayment.provider_reference,
     statusId,
     status: updatedPayment.status,
     statusChanged,
     gatewayResponseReceived: true,
+    environment: updatedPayment.environment || updatedPayment.mode,
   });
 
   return {
@@ -1030,10 +1127,10 @@ export async function verifyPaymentWithSkipCash(db, identifier, skipcashConfig, 
     source: 'skipcash_api',
     statusChanged,
     statusId,
-    statusLabel: SKIPCASH_STATUS_LABELS[statusId] || 'Unknown',
+    statusLabel,
     message: statusChanged
-      ? `Payment verified with SkipCash. Status updated to "${nextStatus}" (${SKIPCASH_STATUS_LABELS[statusId]}).`
-      : `Payment verified with SkipCash. Status remains "${nextStatus}" (${SKIPCASH_STATUS_LABELS[statusId]}).`,
+      ? `Payment verified with SkipCash. Status updated to "${nextStatus}" (${statusLabel}).`
+      : `Payment verified with SkipCash. Status remains "${nextStatus}" (${statusLabel}).`,
     payment: serializePaymentForClient(updatedPayment),
     events,
   };
@@ -1053,8 +1150,22 @@ export function processPaymentNotification(db, payload, authorizationHeader, ski
   const custom1 = getFieldValue(payload, 'Custom1');
   const visaId = getFieldValue(payload, 'VisaId');
 
-  if (statusIdRaw === undefined || statusIdRaw === null || statusIdRaw === '' || (!paymentId && !transactionId)) {
-    const err = new Error('Webhook payload must include StatusId and either PaymentId or TransactionId.');
+  logPayment('info', 'webhook_received', {
+    hasPaymentId: Boolean(paymentId),
+    hasTransactionId: Boolean(transactionId),
+    statusId: Number.isInteger(Number(statusIdRaw)) ? Number(statusIdRaw) : null,
+  });
+
+  if (
+    statusIdRaw === undefined ||
+    statusIdRaw === null ||
+    statusIdRaw === '' ||
+    (!paymentId && !transactionId) ||
+    amount === undefined ||
+    amount === null ||
+    String(amount).trim() === ''
+  ) {
+    const err = new Error('Webhook payload must include StatusId, Amount, and either PaymentId or TransactionId.');
     err.code = 'INVALID_NOTIFICATION';
     err.statusCode = 400;
     throw err;
@@ -1088,6 +1199,10 @@ export function processPaymentNotification(db, payload, authorizationHeader, ski
     err.statusCode = 401;
     throw err;
   }
+  logPayment('info', 'webhook_signature_verified', {
+    hasPaymentId: Boolean(paymentId),
+    hasTransactionId: Boolean(transactionId),
+  });
 
   // When both provider identifiers are present, they must resolve to the same order.
   const paymentById = paymentId
@@ -1099,9 +1214,15 @@ export function processPaymentNotification(db, payload, authorizationHeader, ski
   if (
     paymentId &&
     transactionId &&
-    (paymentById || paymentByTransaction) &&
-    (!paymentById || !paymentByTransaction || paymentById.id !== paymentByTransaction.id)
+    paymentById &&
+    paymentById.transaction_id !== String(transactionId)
   ) {
+    const err = new Error('PaymentId and TransactionId do not identify the same payment order.');
+    err.code = 'PAYMENT_REFERENCE_MISMATCH';
+    err.statusCode = 400;
+    throw err;
+  }
+  if (paymentById && paymentByTransaction && paymentById.id !== paymentByTransaction.id) {
     const err = new Error('PaymentId and TransactionId do not identify the same payment order.');
     err.code = 'PAYMENT_REFERENCE_MISMATCH';
     err.statusCode = 400;
@@ -1122,20 +1243,20 @@ export function processPaymentNotification(db, payload, authorizationHeader, ski
   }
 
   // Verify amount matches stored order amount when provided
-  if (amount !== undefined && amount !== null && String(amount) !== '') {
-    const expectedNum = Number.parseFloat(payment.amount);
-    const receivedNum = Number.parseFloat(String(amount));
-    if (!Number.isFinite(receivedNum) || Math.abs(expectedNum - receivedNum) > 0.001) {
-      logPayment('warn', 'webhook_amount_mismatch', {
-        paymentId: payment.id,
-        expected: payment.amount,
-        received: String(amount),
-      });
-      const err = new Error('Notification amount does not match the recorded payment order amount.');
-      err.code = 'AMOUNT_MISMATCH';
-      err.statusCode = 400;
-      throw err;
-    }
+  if (!AMOUNT_PATTERN.test(String(amount).trim())) {
+    const err = new Error('Notification amount is invalid.');
+    err.code = 'INVALID_AMOUNT';
+    err.statusCode = 400;
+    throw err;
+  }
+  const expectedNum = Number.parseFloat(payment.amount);
+  const receivedNum = Number.parseFloat(String(amount));
+  if (!Number.isFinite(receivedNum) || Math.abs(expectedNum - receivedNum) > 0.001) {
+    logPayment('warn', 'webhook_amount_mismatch');
+    const err = new Error('Notification amount does not match the recorded payment order amount.');
+    err.code = 'AMOUNT_MISMATCH';
+    err.statusCode = 400;
+    throw err;
   }
 
   const mappedStatus = mapSkipCashStatusId(statusId);
@@ -1153,14 +1274,25 @@ export function processPaymentNotification(db, payload, authorizationHeader, ski
     )
     .digest('hex');
 
-  // Idempotent duplicate check
-  const existingEvent = db.prepare('SELECT * FROM payment_events WHERE event_key = ?').get(eventKey);
-  if (existingEvent) {
+  const insertEvent = db.prepare(`
+    INSERT INTO payment_events (
+      payment_id, event_key, provider_reference, status_id, mapped_status, signature_verified
+    ) VALUES (?, ?, ?, ?, ?, 1)
+    ON CONFLICT(event_key) DO NOTHING
+  `).run(
+    payment.id,
+    eventKey,
+    paymentId ? String(paymentId) : payment.provider_reference,
+    statusId,
+    mappedStatus,
+  );
+
+  if (insertEvent.changes === 0) {
+    const existingEvent = db.prepare('SELECT * FROM payment_events WHERE event_key = ?').get(eventKey);
     db.prepare('UPDATE payment_events SET duplicate_count = duplicate_count + 1 WHERE id = ?').run(existingEvent.id);
     const refreshedPayment = db.prepare('SELECT * FROM payments WHERE id = ?').get(payment.id);
     const refreshedEvent = db.prepare('SELECT * FROM payment_events WHERE id = ?').get(existingEvent.id);
     logPayment('info', 'webhook_duplicate_acknowledged', {
-      paymentId: payment.id,
       statusId,
       duplicateCount: refreshedEvent.duplicate_count,
     });
@@ -1175,19 +1307,6 @@ export function processPaymentNotification(db, payload, authorizationHeader, ski
     };
   }
 
-  // Insert unique event record
-  db.prepare(`
-    INSERT INTO payment_events (
-      payment_id, event_key, provider_reference, status_id, mapped_status, signature_verified
-    ) VALUES (?, ?, ?, ?, ?, 1)
-  `).run(
-    payment.id,
-    eventKey,
-    paymentId ? String(paymentId) : payment.provider_reference,
-    statusId,
-    mappedStatus,
-  );
-
   // Never downgrade a previously paid order due to delayed/out-of-order webhooks
   let applied = false;
   const nextStatus = preserveFinalPaymentStatus(payment.status, mappedStatus);
@@ -1200,10 +1319,10 @@ export function processPaymentNotification(db, payload, authorizationHeader, ski
       SET status = ?,
           last_status_id = ?,
           visa_id = COALESCE(?, visa_id),
-          verified_at = CASE WHEN ? IN ('paid', 'refunded') THEN datetime('now') ELSE verified_at END,
+          verified_at = datetime('now'),
           updated_at = datetime('now')
       WHERE id = ?
-    `).run(nextStatus, statusId, visaId ? String(visaId) : null, nextStatus, payment.id);
+    `).run(nextStatus, statusId, visaId ? String(visaId) : null, payment.id);
     applied = true;
   }
 
@@ -1211,8 +1330,6 @@ export function processPaymentNotification(db, payload, authorizationHeader, ski
   const eventRecord = db.prepare('SELECT * FROM payment_events WHERE event_key = ?').get(eventKey);
 
   logPayment('info', 'webhook_processed', {
-    paymentId: updatedPayment.id,
-    transactionId: updatedPayment.transaction_id,
     statusId,
     mappedStatus,
     finalStatus: updatedPayment.status,

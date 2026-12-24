@@ -87,7 +87,7 @@ export function createDatabase(databasePath) {
       visa_id TEXT,
       checkout_url TEXT,
       return_url TEXT,
-      status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'cancelled', 'failed', 'refunded')),
+      status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'cancelled', 'failed', 'expired', 'refunded')),
       mode TEXT NOT NULL CHECK (mode IN ('sandbox', 'production', 'simulated')),
       environment TEXT NOT NULL DEFAULT 'sandbox',
       last_status_id INTEGER,
@@ -350,6 +350,7 @@ function migratePaymentsTableIfNeeded(db) {
     !sql.includes("'cancelled'") ||
     !sql.includes("'production'") ||
     !sql.includes("'refunded'") ||
+    !sql.includes("'expired'") ||
     !sql.includes('idempotency_key') ||
     !sql.includes('environment') ||
     !sql.includes('visa_id') ||
@@ -428,7 +429,7 @@ function migratePaymentsTableIfNeeded(db) {
           visa_id TEXT,
           checkout_url TEXT,
           return_url TEXT,
-          status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'cancelled', 'failed', 'refunded')),
+          status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'cancelled', 'failed', 'expired', 'refunded')),
           mode TEXT NOT NULL CHECK (mode IN ('sandbox', 'production', 'simulated')),
           environment TEXT NOT NULL DEFAULT 'sandbox',
           last_status_id INTEGER,
